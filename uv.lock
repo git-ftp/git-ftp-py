@@ -1112,11 +1112,11 @@ wheels = [
 
 [[package]]
 name = "types-pycurl"
-version = "7.49.1.20261216"
+version = "7.49.1.20261224"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/94/0c/cd6519e6746d562bc3b713c557dc258977ba8b858a73adab8058fc7dc11e/types_pycurl-7.49.1.20261216.tar.gz", hash = "sha256:cb2286f527696cbc2b8c09cf875d1d6ebd0604426e30533d0f63a053903b9574", size = 18558, upload-time = "2026-12-16T12:57:26.348Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/26/35/4678d3e4c513e38ad9aa30911618cd73ec0cc3d9c8bca82d5afc0ad3b2ee/types_pycurl-7.49.1.20261224.tar.gz", hash = "sha256:51ba93803fdcba30c714641417656f67bd4d27d65d0116537d38c463cf0210dd", size = 18582, upload-time = "2026-12-24T07:59:07.999Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/83/e7070f5569acdc43b140656a81962b519712a8b6420a29c6167b69f7092b/types_pycurl-7.49.1.20261216-py3-none-any.whl", hash = "sha256:9892f4437a3e2b1bed58ff6426c723638cc47bced75757c05ae2e4af3b8fc257", size = 16335, upload-time = "2026-12-16T12:57:25.603Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/f8/342e9966d2c2dccecbd41df8e5c177786d559eb0d0cbc728c5c89d5d0f30/types_pycurl-7.49.1.20261224-py3-none-any.whl", hash = "sha256:bd973c3b18de7be75badb5d3ad5efba2d26b4ecf14c5d9450c620e8055344d57", size = 16329, upload-time = "2026-12-24T07:59:07.215Z" },
 ]
 
 [[package]]
