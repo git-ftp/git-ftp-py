@@ -118,6 +118,11 @@ class Output:
         line = self.stdin.readline()
         return line.rstrip("\r\n")
 
+    @property
+    def can_prompt(self) -> bool:
+        """Whether someone can answer: a terminal, or a stdin injected by a test."""
+        return self._stdin is not None or self.stdin.isatty()
+
     def prompt_secret(self, prompt: str) -> str:
         if self._stdin is not None or not self.stdin.isatty():
             # Non-interactive: read a line without echo games (tests, pipes).
