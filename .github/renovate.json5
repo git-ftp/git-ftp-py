@@ -1,0 +1,29 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended"],
+  enabledManagers: ["github-actions", "pep621"],
+  minimumReleaseAge: "3 days",
+  // main has no required checks, so GitHub's own auto-merge could merge before
+  // the tests finish. Renovate itself only merges once every check has passed.
+  platformAutomerge: false,
+  semanticCommits: "enabled",
+  semanticCommitScope: null,
+  packageRules: [
+    {
+      matchUpdateTypes: ["minor", "patch"],
+      automerge: true,
+    },
+    {
+      matchManagers: ["github-actions"],
+      groupName: "actions",
+      semanticCommitType: "ci",
+    },
+    {
+      matchManagers: ["pep621"],
+      groupName: "python",
+      semanticCommitType: "deps",
+      // The ranges in pyproject.toml are open, by default uv.lock would never be updated.
+      rangeStrategy: "update-lockfile",
+    },
+  ],
+}
