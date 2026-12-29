@@ -80,6 +80,8 @@ def run(action: Action, session: Session, opts: DeployOptions) -> DeployResult:
 
 
 class _Run:
+    """One deployment: the state shared by the steps of a single :func:`run` call."""
+
     def __init__(self, action: Action, session: Session, opts: DeployOptions) -> None:
         self.action = action
         self.session = session
@@ -87,7 +89,7 @@ class _Run:
         self.out = session.out
         self.repo = session.require_repo()
         self.url = session.url
-        self._source_root: Path = self.repo.root
+        self._source_root: Path = self.repo.root  # see _source()
 
     # -- entry -------------------------------------------------------------
     def run(self) -> DeployResult:
@@ -132,15 +134,8 @@ class _Run:
             self.out.info(f"No changed files for {self.url.name()}. Everything up-to-date.")
             return DeployResult(local_sha=local, deployed_sha=deployed, up_to_date=True)
 
-        scope_or_host = self.session.scope or self.url.host
         if not self.opts.no_verify:
-            rc = run_hook(
-                self.repo,
-                PRE_PUSH,
-                [scope_or_host, self.url.display(), local, deployed or ""],
-                cs.hook_status(),
-                self.out,
-            )
+            rc = self._run_hook(PRE_PUSH, local, deployed, cs.hook_status())
             if rc:
                 raise HookError(f"{PRE_PUSH} hook failed with exit code {rc}.")
 
@@ -156,13 +151,7 @@ class _Run:
             self._upload_log(local, deployed)
 
         if not self.opts.no_post_hooks:
-            rc = run_hook(
-                self.repo,
-                POST_PUSH,
-                [scope_or_host, self.url.display(), local, deployed or ""],
-                b"",
-                self.out,
-            )
+            rc = self._run_hook(POST_PUSH, local, deployed, b"")
             if rc:
                 if self.opts.enable_post_errors:
                     raise HookError(f"{POST_PUSH} hook failed with exit code {rc}.")
@@ -171,20 +160,30 @@ class _Run:
             local_sha=local, deployed_sha=deployed, uploaded=cs.uploads, deleted=cs.deletes
         )
 
-    def _deployed_sha(self) -> tuple[str | None, bool]:
+    def _run_hook(self, name: str, local: str, deployed: str | None, stdin: bytes) -> int | None:
+        scope_or_host = self.session.scope or self.url.host
+        args = [scope_or_host, self.url.display(), local, deployed or ""]
+        return run_hook(self.repo, name, args, stdin, self.out)
+
+    def _require_first_deploy(self) -> None:
+        """For ``init``: check the remote is reachable and holds no commit log yet."""
         s = self.session
-        log_file = s.deployed_sha1_file
+        self.out.debug(f"Checking remote access to {self.url.display()}.")
+        try:
+            s.primary.mkdir_p("")
+            data = s.primary.get(s.deployed_sha1_file)
+        except RemoteNotFound:
+            data = b""
+        except DownloadError as e:
+            raise UploadError(str(e)) from e  # init reports the upload exit code
+        if data.strip():
+            raise UsageError("Commit found, use 'git ftp push' to sync. Exiting...")
+
+    def _deployed_sha(self) -> tuple[str | None, bool]:
+        """The last deployed commit, and whether to upload all files regardless of it."""
+        s = self.session
         if self.action is Action.INIT:
-            self.out.debug(f"Checking remote access to {self.url.display()}.")
-            try:
-                s.primary.mkdir_p("")
-                data = s.primary.get(log_file)
-            except RemoteNotFound:
-                data = b""
-            except DownloadError as e:
-                raise UploadError(str(e)) from e
-            if data.strip():
-                raise UsageError("Commit found, use 'git ftp push' to sync. Exiting...")
+            self._require_first_deploy()
             return None, True
 
         if self.opts.commit:
@@ -193,7 +192,7 @@ class _Run:
 
         self.out.debug(f"Retrieving last commit from {self.url.display()}.")
         try:
-            data = s.primary.get(log_file)
+            data = s.primary.get(s.deployed_sha1_file)
         except RemoteNotFound:
             data = b""
         except DownloadError as e:
@@ -215,6 +214,12 @@ class _Run:
     def _changeset(
         self, deployed: str | None, take_all: bool, local: str
     ) -> csmod.ChangeSet | None:
+        """What to sync, or None when the remote is up to date.
+
+        The deployed commit may be missing locally (rewritten history, a shallow
+        clone, someone else's branch). Without it there is nothing to diff against,
+        so everything is uploaded, after asking unless ``--force`` was given.
+        """
         repo, syncroot, out = self.repo, self.session.syncroot, self.out
         if not take_all and deployed == local:
             return None
@@ -230,7 +235,7 @@ class _Run:
             "and it is up-to-date."
         )
         answer = out.ask("Do you want to ignore and upload all files again? [y/N]: ")
-        if answer == "":
+        if answer == "":  # Enter or EOF, e.g. no terminal: exits 2, unlike an explicit "n"
             out.info("Aborting...")
             raise UsageError("")
         if answer.lower() != "y":
@@ -262,54 +267,69 @@ class _Run:
         return candidate if candidate.exists() else self.repo.root / path
 
     def _sync(self, cs: csmod.ChangeSet) -> None:
-        out, s = self.out, self.session
-        total = cs.total()
+        s, total = self.session, cs.total()
         if total == 0:
-            out.info("There are no files to sync.")
+            self.out.info("There are no files to sync.")
             return
-        out.info(f"{total} file{'s' if total != 1 else ''} to sync:")
-        done = 0
+        self.out.info(f"{total} file{'s' if total != 1 else ''} to sync:")
+        uploads = self._collect_uploads(cs)
+        with TransferPool(s.connect, s.jobs, self.out, primary=s.primary) as pool:
+            # Uploads are complete before anything is deleted: a failed upload
+            # raises and leaves the old remote files in place.
+            if uploads and not self.opts.dry_run:
+                self._upload(pool, uploads)
+            deletes = self._collect_deletes(cs)
+            if deletes and not self.opts.dry_run:
+                self._delete(pool, deletes)
+
+    def _collect_uploads(self, cs: csmod.ChangeSet) -> list[UploadTask]:
+        """Tasks for the files to upload; submodules are deployed here, recursively."""
         uploads: list[UploadTask] = []
-        for path in cs.uploads:
-            done += 1
-            out.info(f"[{done} of {total}] Buffered for upload '{path}'.")
+        for n, path in enumerate(cs.uploads, start=1):
+            self.out.info(f"[{n} of {cs.total()}] Buffered for upload '{path}'.")
             if path in cs.submodules:
                 self._sync_submodule(path)
                 continue
             local = self._source(path)
             if local.is_dir():
-                out.debug(f"Skipping directory '{path}'.")
+                self.out.debug(f"Skipping directory '{path}'.")
                 continue
             uploads.append(
                 UploadTask(
                     local=local,
-                    remote=csmod.remote_path(path, s.syncroot),
+                    remote=csmod.remote_path(path, self.session.syncroot),
                     size=local.stat().st_size,
                     label=path,
                 )
             )
+        return uploads
+
+    def _collect_deletes(self, cs: csmod.ChangeSet) -> list[DeleteTask]:
         deletes: list[DeleteTask] = []
-        with TransferPool(s.connect, s.jobs, out, primary=s.primary) as pool:
-            if uploads and not self.opts.dry_run:
-                out.info("Uploading ...")
-                try:
-                    size = sum(u.size for u in uploads)
-                    with Progress(out, "Uploading", len(uploads), size=size) as p:
-                        pool.upload(uploads, on_done=p.advance, on_bytes=p.transferred)
-                except TransferError as e:
-                    raise UploadError(f"Could not upload files. {e}") from e
-            for path in cs.deletes:
-                done += 1
-                out.info(f"[{done} of {total}] Buffered for delete '{path}'.")
-                deletes.append(DeleteTask(remote=csmod.remote_path(path, s.syncroot), label=path))
-            if deletes and not self.opts.dry_run:
-                out.info("Deleting ...")
-                with Progress(out, "Deleting", len(deletes)) as p:
-                    errors = pool.delete(deletes, on_done=p.advance)
-                for err in errors:
-                    out.debug(f"Could not delete {err.label}, continuing... ({err.cause})")
-                if errors:
-                    out.warn("Some files and/or directories could not be deleted.")
+        for n, path in enumerate(cs.deletes, start=len(cs.uploads) + 1):
+            self.out.info(f"[{n} of {cs.total()}] Buffered for delete '{path}'.")
+            remote = csmod.remote_path(path, self.session.syncroot)
+            deletes.append(DeleteTask(remote=remote, label=path))
+        return deletes
+
+    def _upload(self, pool: TransferPool, uploads: list[UploadTask]) -> None:
+        self.out.info("Uploading ...")
+        size = sum(u.size for u in uploads)
+        try:
+            with Progress(self.out, "Uploading", len(uploads), size=size) as p:
+                pool.upload(uploads, on_done=p.advance, on_bytes=p.transferred)
+        except TransferError as e:
+            raise UploadError(f"Could not upload files. {e}") from e
+
+    def _delete(self, pool: TransferPool, deletes: list[DeleteTask]) -> None:
+        """Failed deletes only warn: a leftover file does not break the deployment."""
+        self.out.info("Deleting ...")
+        with Progress(self.out, "Deleting", len(deletes)) as p:
+            errors = pool.delete(deletes, on_done=p.advance)
+        for err in errors:
+            self.out.debug(f"Could not delete {err.label}, continuing... ({err.cause})")
+        if errors:
+            self.out.warn("Some files and/or directories could not be deleted.")
 
     def _sync_submodule(self, path: str) -> None:
         display = csmod.remote_path(path, self.session.syncroot)
@@ -320,6 +340,7 @@ class _Run:
             try:
                 run(self.action, subsession, sub_opts)
             except DownloadError:
+                # A submodule added since the last push has no remote log yet.
                 if self.action is not Action.PUSH:
                     raise
                 self.out.info(f"Could not push {display}, trying to init...")
@@ -330,6 +351,7 @@ class _Run:
             subsession.close()
 
     def _upload_log(self, local: str, deployed: str | None) -> None:
+        """Record ``local`` as deployed; done last, so an aborted push is retried in full."""
         s, out = self.session, self.out
         out.debug(f"Uploading commit log to {self.url.display()}{s.deployed_sha1_file}.")
         if not self.opts.dry_run:
