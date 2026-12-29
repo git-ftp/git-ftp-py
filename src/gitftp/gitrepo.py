@@ -99,12 +99,6 @@ class GitRunner:
         proc = self.run("config", "--remove-section", section, ok_codes=())
         return proc.returncode == 0
 
-    def config_get(self, key: str) -> str | None:
-        proc = self.run("config", "--get", key, ok_codes=(0, 1))
-        if proc.returncode != 0:
-            return None
-        return proc.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
-
 
 def _normalise_key(key: str) -> str:
     """Lower-case section and key, keep the subsection (scope) case."""
@@ -231,9 +225,6 @@ class GitRepo(GitRunner):
         """``git stash -u``; True when something was actually stashed."""
         proc = self.run("stash", "push", "-u", ok_codes=(0, 1))
         return proc.returncode == 0 and b"No local changes to save" not in proc.stdout
-
-    def stash_pop(self) -> None:
-        self.run("stash", "pop", "-q")
 
     @contextmanager
     def temporary_worktree(self, ref: str) -> Iterator[Path]:

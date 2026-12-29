@@ -24,9 +24,6 @@ class ChangeSet:
     deletes: list[str] = field(default_factory=list)
     submodules: set[str] = field(default_factory=set)
 
-    def is_empty(self) -> bool:
-        return not self.uploads and not self.deletes
-
     def total(self) -> int:
         return len(self.uploads) + len(self.deletes)
 

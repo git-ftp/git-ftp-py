@@ -171,8 +171,6 @@ class SftpTransport(Transport):
                     continue
         name = host if port == DEFAULT_PORT else f"[{host}]:{port}"
         found = hostkeys.lookup(name)
-        if found is None and port != DEFAULT_PORT:
-            found = None
         return dict(found) if found else {}
 
     def _verify_host_key(self, t: Any, host: str, port: int, expected: dict[str, Any]) -> None:
@@ -288,10 +286,6 @@ class SftpTransport(Transport):
     # -- helpers -----------------------------------------------------------
     def _path(self, rel: str) -> str:
         return self.url.sftp_path(rel)
-
-    def _check_cancel(self) -> None:
-        if self.cancel.is_set():
-            raise TransferCancelled()
 
     def _callback(self, progress: ProgressFn | None) -> Callable[[int, int], None]:
         def cb(done: int, total: int) -> None:

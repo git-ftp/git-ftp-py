@@ -28,28 +28,6 @@ DEFAULT_DEPLOYED_SHA1_FILE = ".git-ftp.log"
 DEFAULT_JOBS = 4
 SCOPE_RE = re.compile(r"^[-0-9a-zA-Z_/]+$")
 
-KEYS = (
-    "url",
-    "user",
-    "password",
-    "password-command",
-    "keychain",
-    "cacert",
-    "insecure",
-    "disable-epsv",
-    "proxy",
-    "no-commit",
-    "branch",
-    "syncroot",
-    "key",
-    "pubkey",
-    "key-passphrase",
-    "remote-root",
-    "deployedsha1file",
-    "jobs",
-    "worktree",
-)
-
 _TRUE = frozenset({"true", "yes", "on", "1"})
 _FALSE = frozenset({"false", "no", "off", "0", ""})
 

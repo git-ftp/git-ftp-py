@@ -14,7 +14,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import TypeVar
 
 from gitftp.output import Output
 from gitftp.transport.base import Connector, ProgressFn, TransferCancelled, Transport
@@ -68,13 +68,6 @@ class _Skipped:
 
 
 SKIPPED = _Skipped()
-
-
-class _Result(Generic[R]):
-    __slots__ = ("value",)
-
-    def __init__(self, value: R | TransferError | _Skipped) -> None:
-        self.value = value
 
 
 class TransferPool:

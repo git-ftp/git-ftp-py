@@ -56,10 +56,6 @@ class Output:
     def tracing(self) -> bool:
         return self.level >= Level.TRACE
 
-    @property
-    def verbose(self) -> bool:
-        return self.level >= Level.VERBOSE
-
     # -- secrets -----------------------------------------------------------
     def add_secret(self, secret: str | None) -> None:
         if secret and secret not in self._secrets:
