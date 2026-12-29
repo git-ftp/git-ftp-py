@@ -6,7 +6,7 @@ from typing import Any
 
 import click
 
-from gitftp import mirror
+from gitftp import snapshot
 from gitftp.cli.options import common_options, prepare, url_argument
 
 
@@ -17,4 +17,4 @@ from gitftp.cli.options import common_options, prepare, url_argument
 @click.pass_context
 def command(ctx: click.Context, /, url: str | None, directory: str | None, **kw: Any) -> None:
     opts, out = prepare(ctx, kw)
-    mirror.run_snapshot(opts, url, directory, out)
+    snapshot.run_snapshot(opts, url, directory, out)

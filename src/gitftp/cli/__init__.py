@@ -7,16 +7,16 @@ import traceback
 
 import click
 
-from gitftp.cli.group import ACTIONS, build_group
+from gitftp.cli.group import ACTIONS, USAGE, build_group
 from gitftp.cli.options import OPTIONAL_VALUE_OPTIONS, VALUE_OPTIONS, long_name
 from gitftp.errors import Aborted, ExitCode, GitFtpError, MissingArgumentError
 from gitftp.output import Level, Output
 
-USAGE = "git-ftp <action> [<options>] [<url>]"
 _PASSTHROUGH = {"-h", "--help", "--version"}
 
 
 def level_from_argv(argv: list[str]) -> Level:
+    """The verbosity before click has parsed anything, so parse errors honour it too."""
     level = Level.NORMAL
     for tok in argv:
         if tok in ("-n", "--silent"):
@@ -44,22 +44,23 @@ def normalize_argv(argv: list[str]) -> list[str] | None:
         if action is None and tok in ACTIONS:
             action = tok
             i += 1
-            continue
-        if tok in OPTIONAL_VALUE_OPTIONS:
+        elif tok in OPTIONAL_VALUE_OPTIONS:
             nxt = argv[i + 1] if i + 1 < n else None
+            # click would take the next token as the value: "-s push" must stay a
+            # bare -s followed by the action.
             if nxt is None or nxt.startswith("-") or (action is None and nxt in ACTIONS):
                 rest.append(f"{long_name(tok)}=")
                 i += 1
-                continue
-            rest.extend([tok, nxt])
-            i += 2
-            continue
-        if tok in VALUE_OPTIONS:
+            else:
+                rest.extend([tok, nxt])
+                i += 2
+        elif tok in VALUE_OPTIONS:
+            # Skip the value too: in "-b push push" the first "push" is a branch.
             rest.extend(argv[i : i + 2])
             i += 2
-            continue
-        rest.append(tok)
-        i += 1
+        else:
+            rest.append(tok)
+            i += 1
     if action is None:
         if not argv:
             return None

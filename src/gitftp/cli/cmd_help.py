@@ -16,10 +16,9 @@ def command(ctx: click.Context, /, **_kw: Any) -> None:
     root = ctx.find_root()
     click.echo(root.get_help())
     click.echo()
-    for name in root.command.list_commands(root) if isinstance(root.command, click.Group) else []:
-        cmd = (
-            root.command.get_command(root, name) if isinstance(root.command, click.Group) else None
-        )
+    assert isinstance(root.command, click.Group)
+    for name in root.command.list_commands(root):
+        cmd = root.command.get_command(root, name)
         if cmd is not None and name not in ("help", "version"):
             click.echo(f"  {name:14s} {cmd.get_short_help_str(limit=80)}")
     click.echo()

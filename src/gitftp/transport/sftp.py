@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import getpass
+import io
 import logging
 import os
 import posixpath
@@ -16,6 +18,7 @@ import socket
 import stat as statmod
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,11 @@ def check_available() -> None:
         raise DownloadError("paramiko is not available; sftp support is disabled.") from e
 
 
+def _known_hosts_name(host: str, port: int) -> str:
+    """How OpenSSH spells a host in known_hosts."""
+    return host if port == DEFAULT_PORT else f"[{host}]:{port}"
+
+
 class DirCache:
     """Remembers created directories so parallel workers do not race on mkdir."""
 
@@ -44,20 +52,16 @@ class DirCache:
         self.known: set[str] = set()
 
 
+@dataclass(kw_only=True)
 class SftpOptions:
-    def __init__(
-        self,
-        *,
-        insecure: bool = False,
-        trace: Callable[[str], None] | None = None,
-        known_hosts_files: list[str] | None = None,
-    ) -> None:
-        self.insecure = insecure
-        self.trace = trace
-        self.known_hosts_files = known_hosts_files
+    insecure: bool = False
+    trace: Callable[[str], None] | None = None
+    known_hosts_files: list[str] | None = None
 
 
 class _TraceHandler(logging.Handler):
+    """Forwards paramiko's log records to the ``-vv`` output."""
+
     def __init__(self, fn: Callable[[str], None]) -> None:
         super().__init__(logging.DEBUG)
         self.fn = fn
@@ -83,7 +87,6 @@ class SftpTransport(Transport):
         self.dircache = dircache or DirCache()
         self._transport: Any = None
         self._sftp: Any = None
-        self._loaded_key: Any = None
 
     # -- lifecycle ---------------------------------------------------------
     def open(self) -> None:
@@ -94,41 +97,12 @@ class SftpTransport(Transport):
         # Load the private key before opening the socket: a locked key with no
         # passphrase should fail fast without a pointless connection (and without
         # leaving a half-open session on the server).
-        if self.creds.key:
-            self._loaded_key = self._load_private_key()
-        if self.options.trace is not None:
-            logger = logging.getLogger("paramiko.transport")
-            logger.setLevel(logging.DEBUG)
-            if not any(isinstance(h, _TraceHandler) for h in logger.handlers):
-                logger.addHandler(_TraceHandler(self.options.trace))
-        try:
-            sock = socket.create_connection((host, port), timeout=30)
-        except OSError as e:
-            raise DownloadError(
-                f"Can't access remote '{self.url.display()}'. Network down? Wrong URL? ({e})"
-            ) from e
-        t = paramiko.Transport(sock)
-        expected = None
-        if not self.options.insecure:
-            expected = self._known_host_keys(host, port)
-            if expected:
-                opts = t.get_security_options()
-                preferred = [k for k in expected if k in opts.key_types]
-                opts.key_types = tuple(
-                    preferred + [k for k in opts.key_types if k not in preferred]
-                )
-        try:
-            t.start_client(timeout=30)
-        except (paramiko.SSHException, OSError) as e:
-            t.close()
-            raise DownloadError(
-                f"Can't access remote '{self.url.display()}'. SSH handshake failed ({e})."
-            ) from e
-        if not self.options.insecure:
-            self._verify_host_key(t, host, port, expected or {})
+        key = self._load_private_key() if self.creds.key else None
+        self._install_trace()
+        t = self._handshake(host, port)
         self._transport = t
         try:
-            self._authenticate(t)
+            self._authenticate(t, key)
         except BaseException:
             t.close()
             raise
@@ -140,6 +114,44 @@ class SftpTransport(Transport):
         if chan is not None:
             chan.settimeout(60)
         self._sftp = sftp
+
+    def _install_trace(self) -> None:
+        if self.options.trace is None:
+            return
+        # The logger is global while every worker opens a transport: add one handler only.
+        logger = logging.getLogger("paramiko.transport")
+        logger.setLevel(logging.DEBUG)
+        if not any(isinstance(h, _TraceHandler) for h in logger.handlers):
+            logger.addHandler(_TraceHandler(self.options.trace))
+
+    def _handshake(self, host: str, port: int) -> Any:
+        """Connect, negotiate encryption and verify the host key; not logged in yet."""
+        import paramiko
+
+        try:
+            sock = socket.create_connection((host, port), timeout=30)
+        except OSError as e:
+            raise DownloadError(
+                f"Can't access remote '{self.url.display()}'. Network down? Wrong URL? ({e})"
+            ) from e
+        t = paramiko.Transport(sock)
+        expected = {} if self.options.insecure else self._known_host_keys(host, port)
+        if expected:
+            # Ask for the key types we know first. The server may have several host
+            # keys and would otherwise present one that is not in known_hosts.
+            opts = t.get_security_options()
+            preferred = [k for k in expected if k in opts.key_types]
+            opts.key_types = tuple(preferred + [k for k in opts.key_types if k not in preferred])
+        try:
+            t.start_client(timeout=30)
+        except (paramiko.SSHException, OSError) as e:
+            t.close()
+            raise DownloadError(
+                f"Can't access remote '{self.url.display()}'. SSH handshake failed ({e})."
+            ) from e
+        if not self.options.insecure:
+            self._verify_host_key(t, host, port, expected)
+        return t
 
     def close(self) -> None:
         if self._sftp is not None:
@@ -169,15 +181,13 @@ class SftpTransport(Transport):
                     hostkeys.load(str(path))
                 except OSError:
                     continue
-        name = host if port == DEFAULT_PORT else f"[{host}]:{port}"
+        name = _known_hosts_name(host, port)
         found = hostkeys.lookup(name)
-        if found is None and port != DEFAULT_PORT:
-            found = None
         return dict(found) if found else {}
 
     def _verify_host_key(self, t: Any, host: str, port: int, expected: dict[str, Any]) -> None:
         key = t.get_remote_server_key()
-        name = host if port == DEFAULT_PORT else f"[{host}]:{port}"
+        name = _known_hosts_name(host, port)
         hint = f"ssh-keyscan -p {port} {host} >> ~/.ssh/known_hosts"
         if not expected:
             t.close()
@@ -206,22 +216,22 @@ class SftpTransport(Transport):
             paramiko.RSAKey,
             paramiko.ECDSAKey,
         ]
+        # The key type is not known up front, so try each class. The second round is
+        # for the passphrase prompted for at the end of the first.
         for _attempt in range(2):
             last: Exception | None = None
             for cls in classes:
                 try:
                     return cls.from_private_key_file(path, password=passphrase or None)
                 except paramiko.PasswordRequiredException:
-                    last = None
-                    break
+                    break  # right type, but encrypted
                 except paramiko.SSHException as e:
                     last = e
-            else:
+            else:  # no class could read it
                 raise DownloadError(f"Could not read private key '{path}': {last}")
-            # Needs a passphrase
             if passphrase:
                 raise DownloadError(f"Wrong passphrase for private key '{path}'.")
-            if not self.out.stdin.isatty() and self.out._stdin is None:
+            if not self.out.can_prompt:
                 raise MissingArgumentError(
                     f"Private key '{path}' is encrypted; give --key-passphrase."
                 )
@@ -229,54 +239,39 @@ class SftpTransport(Transport):
             self.out.add_secret(passphrase)
         raise DownloadError(f"Could not read private key '{path}'.")
 
-    def _authenticate(self, t: Any) -> None:
+    def _authenticate(self, t: Any, key: Any) -> None:
+        """Log in with --key, the ssh-agent's keys, then the password; first success wins."""
         import paramiko
 
         user = self.creds.user or os.environ.get("USER") or os.environ.get("USERNAME") or ""
         if not user:
-            import getpass
-
             user = getpass.getuser()
-        errors: list[str] = []
-        if self.creds.key:
-            key = self._loaded_key if self._loaded_key is not None else self._load_private_key()
-            try:
+
+        if key is not None:
+            with contextlib.suppress(paramiko.AuthenticationException):
                 t.auth_publickey(user, key)
                 return
-            except paramiko.AuthenticationException as e:
-                errors.append(f"key: {e}")
-        if os.environ.get("SSH_AUTH_SOCK"):
-            try:
-                agent_keys = paramiko.Agent().get_keys()
-            except paramiko.SSHException:
-                agent_keys = ()
-            for key in agent_keys:
-                try:
-                    t.auth_publickey(user, key)
-                    return
-                except paramiko.AuthenticationException:
-                    continue
-            if agent_keys:
-                errors.append("agent: no accepted key")
-        if self.creds.password is not None:
-            password = self.creds.password
-            try:
+        agent_keys = self._agent_keys()
+        for candidate in agent_keys:
+            with contextlib.suppress(paramiko.AuthenticationException):
+                t.auth_publickey(user, candidate)
+                return
+        password = self.creds.password
+        if password is not None:
+            with contextlib.suppress(paramiko.AuthenticationException):
                 t.auth_password(user, password)
                 return
-            except paramiko.BadAuthenticationType as e:
-                errors.append(f"password: {e}")
-            except paramiko.AuthenticationException as e:
-                errors.append(f"password: {e}")
-            try:
 
-                def handler(_title: str, _instr: str, prompts: Any) -> list[str]:
-                    return [password for _ in prompts]
+            # Some servers disable "password" but accept the same password as the
+            # answer to a keyboard-interactive prompt (typically PAM).
+            def handler(_title: str, _instr: str, prompts: Any) -> list[str]:
+                return [password for _ in prompts]
 
+            with contextlib.suppress(paramiko.AuthenticationException):
                 t.auth_interactive(user, handler)
                 return
-            except paramiko.AuthenticationException:
-                pass
-        if not errors:
+
+        if key is None and not agent_keys and password is None:
             raise MissingArgumentError(
                 "No SFTP credentials: give a password, a key (--key) or run an ssh-agent."
             )
@@ -285,15 +280,24 @@ class SftpTransport(Transport):
             "Correct user, password or key?"
         )
 
+    @staticmethod
+    def _agent_keys() -> list[Any]:
+        import paramiko
+
+        if not os.environ.get("SSH_AUTH_SOCK"):
+            return []
+        try:
+            return list(paramiko.Agent().get_keys())
+        except paramiko.SSHException:
+            return []
+
     # -- helpers -----------------------------------------------------------
     def _path(self, rel: str) -> str:
         return self.url.sftp_path(rel)
 
-    def _check_cancel(self) -> None:
-        if self.cancel.is_set():
-            raise TransferCancelled()
-
     def _callback(self, progress: ProgressFn | None) -> Callable[[int, int], None]:
+        """paramiko's progress callback; raising is how a running transfer is cancelled."""
+
         def cb(done: int, total: int) -> None:
             if self.cancel.is_set():
                 raise TransferCancelled()
@@ -337,14 +341,12 @@ class SftpTransport(Transport):
                     self._path(remote),
                     file_size=size,
                     callback=self._callback(progress),
-                    confirm=False,
+                    confirm=False,  # saves a stat round trip per file
                 )
         except OSError as e:
             raise UploadError(f"Could not upload '{remote}': {e}") from e
 
     def put_bytes(self, data: bytes, remote: str) -> None:
-        import io
-
         self.mkdir_p(posixpath.dirname(remote))
         try:
             self._sftp.putfo(
@@ -371,24 +373,30 @@ class SftpTransport(Transport):
         acc = ""
         for part in [p for p in full.split("/") if p]:
             acc = f"{acc}/{part}" if acc else lead + part
+            # Held during the server calls: workers must not create the same
+            # directory at the same time.
             with self.dircache.lock:
-                if acc in self.dircache.known:
-                    continue
-                try:
-                    st = self._sftp.stat(acc)
-                    if not statmod.S_ISDIR(st.st_mode or 0):
-                        raise UploadError(f"'{acc}' exists on the remote but is not a directory.")
-                except OSError as e:
-                    if not self._is_enoent(e):
-                        raise UploadError(f"Could not stat '{acc}': {e}") from e
-                    try:
-                        self._sftp.mkdir(acc)
-                    except OSError as e2:
-                        try:
-                            self._sftp.stat(acc)
-                        except OSError:
-                            raise UploadError(f"Could not create directory '{acc}': {e2}") from e2
-                self.dircache.known.add(acc)
+                if acc not in self.dircache.known:
+                    self._ensure_dir(acc)
+                    self.dircache.known.add(acc)
+
+    def _ensure_dir(self, full_path: str) -> None:
+        try:
+            st = self._sftp.stat(full_path)
+        except OSError as e:
+            if not self._is_enoent(e):
+                raise UploadError(f"Could not stat '{full_path}': {e}") from e
+        else:
+            if not statmod.S_ISDIR(st.st_mode or 0):
+                raise UploadError(f"'{full_path}' exists on the remote but is not a directory.")
+            return
+        try:
+            self._sftp.mkdir(full_path)
+        except OSError as e:
+            try:
+                self._sftp.stat(full_path)  # fine if someone else created it meanwhile
+            except OSError:
+                raise UploadError(f"Could not create directory '{full_path}': {e}") from e
 
     def stat(self, path: str) -> Entry | None:
         try:
@@ -408,8 +416,8 @@ class SftpTransport(Transport):
         return self.stat(path) is not None
 
     def list_dir(self, path: str) -> list[Entry]:
-        target = self._path(path.strip("/") + "/" if path.strip("/") else "")
-        if target.endswith("/") and len(target) > 1:
+        target = self._path(path.strip("/"))
+        if len(target) > 1:
             target = target.rstrip("/")
         try:
             attrs = self._sftp.listdir_attr(target)
@@ -424,7 +432,7 @@ class SftpTransport(Transport):
             mode = a.st_mode or 0
             is_link = statmod.S_ISLNK(mode)
             is_dir = statmod.S_ISDIR(mode)
-            if is_link:
+            if is_link:  # the listing describes the link itself; follow it to tell its type
                 child = posixpath.join(target, a.filename) if target != "." else a.filename
                 try:
                     is_dir = statmod.S_ISDIR(self._sftp.stat(child).st_mode or 0)

@@ -18,6 +18,12 @@ from gitftp.url import RemoteURL, parse
 
 
 class Session:
+    """The resolved settings of one invocation plus its main connection.
+
+    ``primary`` is opened on first use and shared by everything that runs outside
+    a transfer pool. ``syncroot`` is '' or ends with a slash.
+    """
+
     def __init__(
         self,
         *,
@@ -109,6 +115,7 @@ class Session:
 
 
 def resolve_syncroot(repo: GitRepo | None, value: str) -> str:
+    """Normalise to '' or ``dir/sub/``, the form git paths are prefixed with."""
     value = value.replace("\\", "/")
     while value.startswith("./"):
         value = value[2:]
@@ -120,6 +127,46 @@ def resolve_syncroot(repo: GitRepo | None, value: str) -> str:
     return value + "/"
 
 
+def _discover_repo(cwd: Path, *, required: bool) -> GitRepo | None:
+    try:
+        return GitRepo.discover(cwd)
+    except GitError:
+        if required:
+            raise
+        return None
+
+
+def _resolve_scope(value: str | None, repo: GitRepo | None) -> str | None:
+    """None without ``-s``; a bare ``-s`` (empty value) means the current branch."""
+    if value is None:
+        return None
+    if value:
+        scope = value
+    elif repo is not None:
+        scope = repo.current_branch()
+    else:
+        raise MissingArgumentError("Missing scope argument.")
+    return validate_scope(scope, from_option=True)
+
+
+def _transport_options(opts: CliOptions, cfg: Config, out: Output) -> registry.TransportOptions:
+    # An unreadable --cacert falls through to the configured one, then to the system CAs.
+    cacert = None
+    for candidate in (opts.cacert, cfg.get("cacert")):
+        if candidate and os.access(candidate, os.R_OK):
+            cacert = candidate
+            break
+    return registry.TransportOptions(
+        insecure=opts.insecure or cfg.get_bool("insecure"),
+        cacert=cacert,
+        active=opts.active,
+        # EPSV is a passive-mode command, so it is irrelevant with --active.
+        disable_epsv=(not opts.active) and (opts.disable_epsv or cfg.get_bool("disable-epsv")),
+        proxy=opts.proxy or cfg.get("proxy") or cfg.git_option("http.proxy") or None,
+        trace=out.trace if out.tracing else None,
+    )
+
+
 def open_session(
     opts: CliOptions,
     url_arg: str | None,
@@ -129,36 +176,20 @@ def open_session(
     need_repo: bool = True,
     need_url: bool = True,
 ) -> Session:
+    """Resolve options, environment and config into a session; does not connect yet."""
     cwd = cwd or Path.cwd()
     git = GitRunner(cwd)
     git.check_version()
 
-    repo: GitRepo | None
-    if need_repo:
-        repo = GitRepo.discover(cwd)
-    else:
-        try:
-            repo = GitRepo.discover(cwd)
-        except GitError:
-            repo = None
-
-    scope: str | None = None
-    if opts.scope is not None:
-        if opts.scope:
-            scope = opts.scope
-        elif repo is not None:
-            scope = repo.current_branch()
-        else:
-            raise MissingArgumentError("Missing scope argument.")
-        validate_scope(scope, from_option=True)
-
+    repo = _discover_repo(cwd, required=need_repo)
+    scope = _resolve_scope(opts.scope, repo)
     cfg = Config.load(git, repo.root if repo else None, scope)
 
     raw_url = url_arg or os.environ.get("GIT_FTP_URL") or cfg.get("url")
     if not raw_url:
         if need_url:
             raise MissingArgumentError("Remote host not set.")
-        raw_url = "ftp://localhost"
+        raw_url = "ftp://localhost"  # placeholder; the caller reports the missing URL
     url = parse(raw_url)
     remote_root = opts.remote_root if opts.remote_root is not None else cfg.get("remote-root")
     if remote_root:
@@ -170,23 +201,7 @@ def open_session(
     url.user = creds.user or None
     url.password = None
 
-    insecure = opts.insecure or cfg.get_bool("insecure")
-    cacert = None
-    for candidate in (opts.cacert, cfg.get("cacert")):
-        if candidate and os.access(candidate, os.R_OK):
-            cacert = candidate
-            break
-    disable_epsv = (not opts.active) and (opts.disable_epsv or cfg.get_bool("disable-epsv"))
-    proxy = opts.proxy or cfg.get("proxy") or cfg.git_option("http.proxy") or None
-    topts = registry.TransportOptions(
-        insecure=insecure,
-        cacert=cacert,
-        active=opts.active,
-        disable_epsv=disable_epsv,
-        proxy=proxy,
-        trace=out.trace if out.tracing else None,
-    )
-
+    topts = _transport_options(opts, cfg, out)
     jobs = opts.jobs if opts.jobs is not None else cfg.get_int("jobs", DEFAULT_JOBS)
     syncroot = resolve_syncroot(
         repo, opts.syncroot if opts.syncroot is not None else cfg.get("syncroot")

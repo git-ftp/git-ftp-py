@@ -14,6 +14,16 @@ from pathlib import Path
 IGNORE_FILE = ".git-ftp-ignore"
 
 
+def _bracket_end(pattern: str, start: int) -> int | None:
+    """Index of the ``]`` closing the bracket whose body begins at ``start``."""
+    j = start
+    if j < len(pattern) and pattern[j] in "!^":
+        j += 1
+    # A "]" directly after the opening (or the negation) is an ordinary member.
+    end = pattern.find("]", j + 1)
+    return None if end == -1 else end
+
+
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
     """Translate a bash ``case`` glob into an anchored regex."""
     i, n = 0, len(pattern)
@@ -29,19 +39,13 @@ def glob_to_regex(pattern: str) -> re.Pattern[str]:
             out.append(re.escape(pattern[i]))
             i += 1
         elif c == "[":
-            j = i
-            if j < n and pattern[j] in "!^":
-                j += 1
-            if j < n and pattern[j] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                j += 1
-            if j >= n:
-                out.append(re.escape(c))
+            end = _bracket_end(pattern, i)
+            if end is None:
+                out.append(re.escape(c))  # unterminated: a literal "[", as in bash
             else:
-                body = pattern[i:j]
-                i = j + 1
-                if body and body[0] in "!^":
+                body = pattern[i:end]
+                i = end + 1
+                if body[0] in "!^":  # the shell negates with "!", regexes with "^"
                     body = "^" + body[1:]
                 body = body.replace("\\", "\\\\")
                 out.append(f"[{body}]")

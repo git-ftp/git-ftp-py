@@ -22,6 +22,16 @@ from gitftp.errors import GitError
 MIN_GIT_VERSION = (1, 7, 0)
 
 
+def _decode(data: bytes) -> str:
+    """Decode git output; ``surrogateescape`` lets non-UTF-8 file names round-trip."""
+    return data.decode("utf-8", "surrogateescape")
+
+
+def _split_z(data: bytes) -> list[str]:
+    """Split the NUL-separated output of git's ``-z`` options."""
+    return [_decode(item) for item in data.split(b"\0") if item]
+
+
 class UnknownCommit(Exception):
     """A diff against a commit git does not know."""
 
@@ -40,7 +50,7 @@ class GitRunner:
         inherit_stdio: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
         env = dict(os.environ)
-        env["LC_ALL"] = "C"
+        env["LC_ALL"] = "C"  # some callers match git's untranslated messages
         try:
             proc = subprocess.run(
                 ["git", *args],
@@ -60,7 +70,7 @@ class GitRunner:
         return proc
 
     def out(self, *args: str, ok_codes: Sequence[int] = (0,)) -> str:
-        return self.run(*args, ok_codes=ok_codes).stdout.decode("utf-8", "surrogateescape")
+        return _decode(self.run(*args, ok_codes=ok_codes).stdout)
 
     def check_version(self) -> None:
         text = self.out("--version")
@@ -81,11 +91,9 @@ class GitRunner:
         args += ["--list", "-z"]
         proc = self.run(*args, ok_codes=(0, 128))
         result: dict[str, str | None] = {}
-        for item in proc.stdout.split(b"\0"):
-            if not item:
-                continue
-            text = item.decode("utf-8", "surrogateescape")
-            key, has_value, value = text.partition("\n")
+        for item in _split_z(proc.stdout):
+            # "key\nvalue", or just "key" for a valueless entry
+            key, has_value, value = item.partition("\n")
             result[_normalise_key(key)] = value if has_value else None
         return result
 
@@ -98,12 +106,6 @@ class GitRunner:
     def config_remove_section(self, section: str) -> bool:
         proc = self.run("config", "--remove-section", section, ok_codes=())
         return proc.returncode == 0
-
-    def config_get(self, key: str) -> str | None:
-        proc = self.run("config", "--get", key, ok_codes=(0, 1))
-        if proc.returncode != 0:
-            return None
-        return proc.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
 
 
 def _normalise_key(key: str) -> str:
@@ -125,7 +127,7 @@ class GitRepo(GitRunner):
     def discover(cls, cwd: Path) -> GitRepo:
         runner = GitRunner(cwd)
         proc = runner.run("rev-parse", "--show-toplevel", ok_codes=(0, 128))
-        top = proc.stdout.decode("utf-8", "surrogateescape").strip()
+        top = _decode(proc.stdout).strip()
         if proc.returncode != 0 or not top:
             raise GitError("Not a Git project? Exiting...")
         return cls(Path(top))
@@ -144,7 +146,7 @@ class GitRepo(GitRunner):
     def current_branch(self) -> str:
         proc = self.run("symbolic-ref", "-q", "--short", "HEAD", ok_codes=(0, 1))
         if proc.returncode == 0:
-            return proc.stdout.decode("utf-8", "surrogateescape").strip()
+            return _decode(proc.stdout).strip()
         return self.head_sha()
 
     def checkout(self, ref: str) -> bool:
@@ -152,18 +154,23 @@ class GitRepo(GitRunner):
         return proc.returncode == 0
 
     def is_dirty(self) -> bool:
+        """Whether tracked files have changes (untracked files do not count)."""
         return bool(self.out("status", "-uno", "--porcelain").strip())
+
+    def require_no_uncommitted_changes(self) -> None:
+        if self.is_dirty():
+            raise GitError("Dirty repository: Having uncommitted changes. Exiting...")
 
     def has_any_changes(self) -> bool:
         return bool(self.out("status", "--porcelain").strip())
 
     def empty_tree(self) -> str:
+        """The empty tree's id: diffing against it reports every file as added."""
         return self.out("hash-object", "-t", "tree", os.devnull).strip()
 
     # -- file lists (NUL separated, repo-relative, forward slashes) --------
     def _z(self, *args: str, ok_codes: Sequence[int] = (0,)) -> list[str]:
-        data = self.run(*args, ok_codes=ok_codes).stdout
-        return [p.decode("utf-8", "surrogateescape") for p in data.split(b"\0") if p]
+        return _split_z(self.run(*args, ok_codes=ok_codes).stdout)
 
     def ls_files(self, prefix: str = "") -> list[str]:
         return self._z("ls-files", "-z", "--", prefix or ".")
@@ -182,7 +189,7 @@ class GitRepo(GitRunner):
         )
         if proc.returncode != 0:
             raise UnknownCommit(base)
-        return [p.decode("utf-8", "surrogateescape") for p in proc.stdout.split(b"\0") if p]
+        return _split_z(proc.stdout)
 
     def diff_quiet_changed(self, base: str, path: str) -> bool:
         """``git diff --quiet base -- path``; any non-zero status counts as changed."""
@@ -204,9 +211,11 @@ class GitRepo(GitRunner):
             args += ["--", prefix]
         proc = self.run(*args, ok_codes=(0, 1, 128))
         result: dict[str, bool] = {}
-        for line in proc.stdout.decode("utf-8", "surrogateescape").splitlines():
+        for line in _decode(proc.stdout).splitlines():
             if not line.strip():
                 continue
+            # "<flag><sha> <path> (<describe>)"; the flag is "-" for uninitialised,
+            # "+" for a different commit checked out, "U" for merge conflicts.
             initialised = not line.startswith("-")
             parts = line.strip().lstrip("-+U").split()
             if parts and len(parts) >= 2:
@@ -219,7 +228,7 @@ class GitRepo(GitRunner):
             return set()
         data = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in paths)
         proc = self.run("check-ignore", "-z", "--stdin", input=data, ok_codes=(0, 1))
-        return {p.decode("utf-8", "surrogateescape") for p in proc.stdout.split(b"\0") if p}
+        return set(_split_z(proc.stdout))
 
     def hooks_dir(self) -> Path:
         path = self.out("rev-parse", "--git-path", "hooks").strip()
@@ -231,9 +240,6 @@ class GitRepo(GitRunner):
         """``git stash -u``; True when something was actually stashed."""
         proc = self.run("stash", "push", "-u", ok_codes=(0, 1))
         return proc.returncode == 0 and b"No local changes to save" not in proc.stdout
-
-    def stash_pop(self) -> None:
-        self.run("stash", "pop", "-q")
 
     @contextmanager
     def temporary_worktree(self, ref: str) -> Iterator[Path]:

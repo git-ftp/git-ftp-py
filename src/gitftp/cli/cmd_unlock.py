@@ -6,8 +6,9 @@ from typing import Any
 
 import click
 
-from gitftp import mirror
 from gitftp.cli.options import common_options, session_for, url_argument
+from gitftp.lock import LOCK_FILE
+from gitftp.transport import registry
 
 
 @click.command("unlock", short_help="Remove a stale remote lock left by an interrupted deploy.")
@@ -16,4 +17,6 @@ from gitftp.cli.options import common_options, session_for, url_argument
 @click.pass_context
 def command(ctx: click.Context, /, url: str | None, **kw: Any) -> None:
     _opts, session = session_for(ctx, url, kw, need_repo=False)
-    mirror.run_unlock(session)
+    registry.check_available(session.url.scheme)
+    session.primary.delete(LOCK_FILE)
+    session.out.info("Remote lock removed.")

@@ -35,7 +35,6 @@ class Scheme(str, enum.Enum):
 
 DEFAULT_SCHEME = Scheme.FTP
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", re.DOTALL)
-_PORT_HOST_RE = re.compile(r"^[^/:]+:\d+$")
 
 
 @dataclass
@@ -92,6 +91,8 @@ class RemoteURL:
         return f"{self.scheme.curl_scheme}://{self.host}"
 
     def _curl_path(self, rel: str) -> str:
+        # FTP URL paths are relative to the login directory; an encoded slash up front
+        # makes libcurl start at the server root instead.
         lead = "%2F" if self.absolute else ""
         return lead + escape_path(self.path + rel)
 
@@ -106,7 +107,7 @@ class RemoteURL:
 
     def sftp_path(self, rel: str = "") -> str:
         """Path for the SFTP subsystem: absolute, ``~/``-relative or login-dir relative."""
-        base = self.path
+        base = self.path  # SFTP already starts in the login directory, so "~/" is dropped
         if base.startswith("~/"):
             base = base[2:]
         lead = "/" if self.absolute else ""
@@ -158,33 +159,33 @@ def unescape(s: str) -> str:
     return unquote(s, errors="surrogateescape")
 
 
+def _split_scheme(raw: str) -> tuple[Scheme, str]:
+    """The scheme (ftp when omitted) and everything after ``://``."""
+    m = _SCHEME_RE.match(raw)
+    if m:
+        name = m.group(1).lower()
+        try:
+            return Scheme(name), m.group(2)
+        except ValueError:
+            raise UnknownProtocolError(f"Protocol unknown '{name}://'.") from None
+    head = raw.split("/", 1)[0]
+    # "ftp:host" (one slash missing) or "foo:bar" is not a host:port form.
+    if (
+        "@" not in head
+        and re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", head)
+        and not head.split(":", 1)[1].isdigit()
+    ):
+        raise UnknownProtocolError(f"Protocol unknown '{head.split(':', 1)[0]}:'.")
+    return DEFAULT_SCHEME, raw
+
+
 def parse(raw: str) -> RemoteURL:
     """Parse ``[scheme://][user[:password]@]host[:port][/path]``."""
     raw = raw.strip()
     if not raw:
         raise MissingArgumentError("Remote host not set.")
 
-    m = _SCHEME_RE.match(raw)
-    if m:
-        scheme_name, rest = m.group(1).lower(), m.group(2)
-        try:
-            scheme = Scheme(scheme_name)
-        except ValueError:
-            raise UnknownProtocolError(f"Protocol unknown '{scheme_name}://'.") from None
-    else:
-        rest = raw
-        head = rest.split("/", 1)[0]
-        # "ftp:host" (one slash missing) or "foo:bar" is not a host:port form.
-        if (
-            ":" in head
-            and "@" not in head
-            and not _PORT_HOST_RE.match(head)
-            and re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", head)
-            and not head.split(":", 1)[1].isdigit()
-        ):
-            name = head.split(":", 1)[0]
-            raise UnknownProtocolError(f"Protocol unknown '{name}:'.")
-        scheme = DEFAULT_SCHEME
+    scheme, rest = _split_scheme(raw)
 
     # userinfo: split at the LAST '@' of the authority part (passwords may contain '@').
     authority, sep, path = rest.partition("/")
