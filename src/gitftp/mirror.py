@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -55,6 +57,24 @@ class MirrorPlan:
 
 
 # -- scanning -----------------------------------------------------------------
+def _require_plain_name(name: str) -> None:
+    """Refuse a listed name that is not a single path component, such as ``../x``.
+
+    Skipping it instead would make the local counterpart look deleted on the remote.
+    """
+    separators = "/\0\\:" if sys.platform == "win32" else "/\0"
+    if name in ("", ".", "..") or any(c in separators for c in name):
+        raise DownloadError(f"The server listed an invalid file name: {name!r}.")
+    # _excluded() skips these names as they are, but macOS and Windows also open the
+    # files under other spellings, such as ".GIT" or ".git-ftp-config.".
+    # Case folding covers ligatures; format characters (Cf) are invisible and ignored by HFS+.
+    visible = "".join(c for c in name if unicodedata.category(c) != "Cf")
+    folded = unicodedata.normalize("NFKC", visible).casefold()
+    canonical = folded.split(":")[0].rstrip(" .")
+    if name not in PROTECTED and (canonical in PROTECTED or canonical == "git~1"):
+        raise DownloadError(f"The server listed an invalid file name: {name!r}.")
+
+
 def scan_remote(pool: TransferPool, out: Output) -> dict[str, Entry]:
     """Recursive listing: ``rel`` -> Entry, directories keyed with a trailing '/'."""
 
@@ -71,6 +91,7 @@ def scan_remote(pool: TransferPool, out: Output) -> dict[str, Entry]:
             if not isinstance(entries, list):
                 continue  # skipped after a cancel
             for e in entries:
+                _require_plain_name(e.name)
                 rel = f"{directory}{e.name}"
                 if e.is_dir:
                     result[rel + "/"] = e
@@ -185,6 +206,26 @@ def build_plan(
     return plan
 
 
+def _is_protected(path: Path, base: Path) -> bool:
+    """Whether ``path`` is a protected file under any spelling the filesystem accepts."""
+    if not os.path.lexists(path):
+        return False
+    st = os.lstat(path)
+    candidates = (base / name for name in PROTECTED)
+    return any(p.exists() and os.path.samestat(st, p.stat()) for p in candidates)
+
+
+def _require_inside(directory: Path, base: Path) -> None:
+    """Refuse to write below ``directory`` when a symlink leads it out of ``base`` or into .git."""
+    resolved, root = directory.resolve(), base.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise FilesystemError(f"Refusing to write to '{directory}' outside of '{base}'.")
+    parts = resolved.relative_to(root).parts
+    ancestors = [root.joinpath(*parts[:n]) for n in range(1, len(parts) + 1)]
+    if ".git" in parts or any(_is_protected(p, root) for p in ancestors):
+        raise FilesystemError(f"Refusing to write to '{directory}' inside .git.")
+
+
 def _safe_remove(target: Path, base: Path) -> None:
     """Delete ``target``, refusing anything that resolves outside ``base`` or into .git."""
     resolved = target.resolve()
@@ -219,8 +260,17 @@ def apply_plan(
         seen.add(p)
         _safe_remove(p, base)
         deleted += 1
+    # Checked after the deletes: they may have removed a conflicting symlink.
     for d in plan.mkdirs:
+        _require_inside(d, base)
         d.mkdir(parents=True, exist_ok=True)
+    for parent in {t.local.parent for t in plan.downloads}:
+        _require_inside(parent, base)
+    for t in plan.downloads:
+        # Resolved, because a symlink in the repository may lead back to its top level.
+        top_level = t.local.parent.resolve() == base.resolve()
+        if top_level and (t.local.name in PROTECTED or _is_protected(t.local, base)):
+            raise FilesystemError(f"Refusing to overwrite '{t.local}'.")
     if plan.downloads:
         try:
             sizes = [d.size for d in plan.downloads]
