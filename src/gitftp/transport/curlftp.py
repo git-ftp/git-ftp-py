@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import posixpath
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,8 @@ E_REMOTE_FILE_NOT_FOUND = 78
 E_SSL_CACERT_BADFILE = 77
 E_SSL_PEER_CERTIFICATE = 51
 
+# libcurl reports a failed CWD as "access denied", so a missing directory looks the
+# same as a forbidden one; both are treated as "not there".
 NOT_FOUND_CODES = frozenset(
     {E_REMOTE_ACCESS_DENIED, E_FTP_COULDNT_RETR_FILE, E_REMOTE_FILE_NOT_FOUND}
 )
@@ -40,25 +43,21 @@ TLS_CODES = frozenset(
 )
 
 
+# CURLFTP_CREATE_DIR_RETRY: when MKD fails, try CWD once more, because a parallel
+# worker may have created the directory in the meantime.
+CREATE_DIR_RETRY = 2
+
+
+@dataclass(kw_only=True)
 class CurlOptions:
     """Transport settings coming from the command line and config."""
 
-    def __init__(
-        self,
-        *,
-        insecure: bool = False,
-        cacert: str | None = None,
-        active: bool = False,
-        disable_epsv: bool = False,
-        proxy: str | None = None,
-        trace: Callable[[str], None] | None = None,
-    ) -> None:
-        self.insecure = insecure
-        self.cacert = cacert
-        self.active = active
-        self.disable_epsv = disable_epsv
-        self.proxy = proxy
-        self.trace = trace
+    insecure: bool = False
+    cacert: str | None = None
+    active: bool = False
+    disable_epsv: bool = False
+    proxy: str | None = None
+    trace: Callable[[str], None] | None = None
 
 
 def check_available(scheme: Scheme) -> None:
@@ -69,7 +68,7 @@ def check_available(scheme: Scheme) -> None:
             "pycurl is not available; install git-ftp with its wheels or the libcurl "
             "development headers."
         ) from e
-    info = pycurl.version_info()
+    info = pycurl.version_info()  # [5]: TLS library or None, [8]: protocols
     protocols = set(info[8])
     if "ftp" not in protocols:
         raise DownloadError("Protocol 'ftp' is not supported by the installed libcurl.")
@@ -110,6 +109,13 @@ def _discard_body(data: bytes) -> int:
     return len(data)
 
 
+class CurlError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(code, message)
+        self.code = code
+        self.message = message
+
+
 class CurlFtpTransport(Transport):
     def __init__(
         self, url: RemoteURL, creds: Credentials, options: CurlOptions, out: Output
@@ -120,7 +126,7 @@ class CurlFtpTransport(Transport):
         self.options = options
         self.out = out
         self._curl: Any = None
-        self._mlsd_supported = True
+        self._mlsd_supported = True  # until this server proves otherwise
         self._progress: ProgressFn | None = None
 
     # -- lifecycle ---------------------------------------------------------
@@ -137,8 +143,9 @@ class CurlFtpTransport(Transport):
 
     # -- callbacks ---------------------------------------------------------
     def _xferinfo(self, dl_total: int, dl_now: int, ul_total: int, ul_now: int) -> int:
+        """libcurl's progress callback; also the only place to interrupt a transfer."""
         if self.cancel.is_set():
-            return 1
+            return 1  # non-zero makes libcurl abort the transfer
         if self._progress is not None:
             if ul_total or ul_now:
                 self._progress(ul_now, ul_total)
@@ -147,6 +154,7 @@ class CurlFtpTransport(Transport):
         return 0
 
     def _debug(self, kind: int, data: bytes) -> None:
+        # 0 = info text, 1 = server reply, 2 = command sent; above that is file content.
         if self.options.trace is None or kind > 2:
             return
         prefix = {0: "* ", 1: "< ", 2: "> "}[kind]
@@ -156,50 +164,67 @@ class CurlFtpTransport(Transport):
 
     # -- request setup -----------------------------------------------------
     def _prepare(self, target: str) -> Any:
+        """The handle, reset and configured for one request to ``target``."""
         pc = self._pycurl
         c = self._curl
-        c.reset()
+        c.reset()  # clears the options but keeps the logged-in connection
         c.setopt(pc.URL, target)
         if hasattr(pc, "PROTOCOLS_STR"):
             c.setopt(pc.PROTOCOLS_STR, "ftp,ftps")
         else:  # pragma: no cover - older libcurl
             c.setopt(pc.PROTOCOLS, pc.PROTO_FTP | pc.PROTO_FTPS)
-        if self.creds.user:
-            c.setopt(pc.USERNAME, self.creds.user.encode("utf-8", "surrogateescape"))
-            if self.creds.password is not None:
-                c.setopt(pc.PASSWORD, self.creds.password.encode("utf-8", "surrogateescape"))
-            c.setopt(pc.NETRC, pc.NETRC_IGNORED)
-        else:
-            c.setopt(pc.NETRC, pc.NETRC_OPTIONAL)
-        c.setopt(pc.NOSIGNAL, 1)
-        c.setopt(pc.TCP_KEEPALIVE, 1)
-        c.setopt(pc.CONNECTTIMEOUT_MS, 30000)
-        c.setopt(pc.LOW_SPEED_LIMIT, 1)
-        c.setopt(pc.LOW_SPEED_TIME, 60)
-        c.setopt(pc.FTP_RESPONSE_TIMEOUT, 60)
-        c.setopt(pc.FTP_SKIP_PASV_IP, 1)
-        if self.options.active:
-            c.setopt(pc.FTPPORT, "-")
-        elif self.options.disable_epsv:
-            c.setopt(pc.FTP_USE_EPSV, 0)
-        if self.options.proxy:
-            c.setopt(pc.PROXY, self.options.proxy)
+        self._set_login(c)
+        self._set_connection(c)
         if self.url.scheme.secure:
-            c.setopt(pc.USE_SSL, pc.USESSL_ALL)
-            c.setopt(pc.SSLVERSION, pc.SSLVERSION_TLSv1_2)
-            if self.options.insecure:
-                c.setopt(pc.SSL_VERIFYPEER, 0)
-                c.setopt(pc.SSL_VERIFYHOST, 0)
-            if self.options.cacert:
-                c.setopt(pc.CAINFO, self.options.cacert)
+            self._set_tls(c)
         c.setopt(pc.HEADERFUNCTION, _discard)
         c.setopt(pc.WRITEFUNCTION, _discard_body)
-        c.setopt(pc.NOPROGRESS, 0)
+        c.setopt(pc.NOPROGRESS, 0)  # enables XFERINFOFUNCTION, hence cancelling
         c.setopt(pc.XFERINFOFUNCTION, self._xferinfo)
         if self.options.trace is not None:
             c.setopt(pc.VERBOSE, 1)
             c.setopt(pc.DEBUGFUNCTION, self._debug)
         return c
+
+    def _set_login(self, c: Any) -> None:
+        pc = self._pycurl
+        if self.creds.user:
+            c.setopt(pc.USERNAME, self.creds.user.encode("utf-8", "surrogateescape"))
+            if self.creds.password is not None:
+                c.setopt(pc.PASSWORD, self.creds.password.encode("utf-8", "surrogateescape"))
+            c.setopt(pc.NETRC, pc.NETRC_IGNORED)  # must not override the resolved login
+        else:
+            c.setopt(pc.NETRC, pc.NETRC_OPTIONAL)
+
+    def _set_connection(self, c: Any) -> None:
+        pc = self._pycurl
+        c.setopt(pc.NOSIGNAL, 1)  # signal-based timeouts are unsafe in worker threads
+        c.setopt(pc.TCP_KEEPALIVE, 1)
+        c.setopt(pc.CONNECTTIMEOUT_MS, 30000)
+        # No overall timeout, big files may take long; give up after a minute of
+        # stalling (less than 1 byte/s) or of waiting for a server reply.
+        c.setopt(pc.LOW_SPEED_LIMIT, 1)
+        c.setopt(pc.LOW_SPEED_TIME, 60)
+        c.setopt(pc.FTP_RESPONSE_TIMEOUT, 60)
+        # Servers behind NAT announce their private address in the PASV reply; use
+        # the address of the control connection instead.
+        c.setopt(pc.FTP_SKIP_PASV_IP, 1)
+        if self.options.active:
+            c.setopt(pc.FTPPORT, "-")  # active mode from the default local address
+        elif self.options.disable_epsv:
+            c.setopt(pc.FTP_USE_EPSV, 0)
+        if self.options.proxy:
+            c.setopt(pc.PROXY, self.options.proxy)
+
+    def _set_tls(self, c: Any) -> None:
+        pc = self._pycurl
+        c.setopt(pc.USE_SSL, pc.USESSL_ALL)  # fail rather than fall back to plain text
+        c.setopt(pc.SSLVERSION, pc.SSLVERSION_TLSv1_2)  # the minimum version
+        if self.options.insecure:
+            c.setopt(pc.SSL_VERIFYPEER, 0)
+            c.setopt(pc.SSL_VERIFYHOST, 0)
+        if self.options.cacert:
+            c.setopt(pc.CAINFO, self.options.cacert)
 
     def _perform(self, c: Any) -> None:
         """Perform, re-raising libcurl errors as :class:`CurlError`."""
@@ -210,6 +235,9 @@ class CurlFtpTransport(Transport):
             code = int(args[0]) if args else 0
             message = str(args[1]) if len(args) > 1 else ""
             raise CurlError(code, message) from None
+
+    def _describe(self, e: CurlError) -> str:
+        return describe_error(e.code, e.message, self.url)
 
     def _file_url(self, path: str) -> str:
         return self.url.curl_file_url(path)
@@ -224,7 +252,7 @@ class CurlFtpTransport(Transport):
         except CurlError as e:
             if e.code in NOT_FOUND_CODES:
                 raise RemoteNotFound(path) from e
-            raise DownloadError(describe_error(e.code, e.message, self.url)) from e
+            raise DownloadError(self._describe(e)) from e
         return buf.getvalue()
 
     def get_file(self, path: str, local: Path, *, progress: ProgressFn | None = None) -> None:
@@ -238,7 +266,7 @@ class CurlFtpTransport(Transport):
                 except CurlError as e:
                     if e.code in NOT_FOUND_CODES:
                         raise RemoteNotFound(path) from e
-                    raise DownloadError(describe_error(e.code, e.message, self.url)) from e
+                    raise DownloadError(self._describe(e)) from e
         finally:
             self._progress = None
 
@@ -248,11 +276,11 @@ class CurlFtpTransport(Transport):
         c.setopt(pc.UPLOAD, 1)
         c.setopt(pc.READDATA, reader)
         c.setopt(pc.INFILESIZE_LARGE, size)
-        c.setopt(pc.FTP_CREATE_MISSING_DIRS, 2)
+        c.setopt(pc.FTP_CREATE_MISSING_DIRS, CREATE_DIR_RETRY)
         try:
             self._perform(c)
         except CurlError as e:
-            raise UploadError(describe_error(e.code, e.message, self.url)) from e
+            raise UploadError(self._describe(e)) from e
 
     def put(
         self, local: Path, remote: str, size: int, *, progress: ProgressFn | None = None
@@ -269,6 +297,8 @@ class CurlFtpTransport(Transport):
 
     def delete(self, path: str) -> None:
         pc = self._pycurl
+        # DELE has no curl operation of its own: "list" the directory without a body
+        # and send the command afterwards, when libcurl has changed into it.
         directory, name = posixpath.split(path)
         c = self._prepare(self.url.curl_dir_url(directory))
         c.setopt(pc.NOBODY, 1)
@@ -279,18 +309,18 @@ class CurlFtpTransport(Transport):
             if e.code == E_REMOTE_ACCESS_DENIED:
                 return  # the directory is gone, so is the file
             if e.code == E_QUOTE_ERROR and not self.exists(path):
-                return
+                return  # DELE failed because the file was already absent
             raise UploadError(f"Could not delete '{path}': {e.message}") from e
 
     def mkdir_p(self, directory: str) -> None:
         pc = self._pycurl
         c = self._prepare(self.url.curl_dir_url(directory))
         c.setopt(pc.NOBODY, 1)
-        c.setopt(pc.FTP_CREATE_MISSING_DIRS, 2)
+        c.setopt(pc.FTP_CREATE_MISSING_DIRS, CREATE_DIR_RETRY)
         try:
             self._perform(c)
         except CurlError as e:
-            raise UploadError(describe_error(e.code, e.message, self.url)) from e
+            raise UploadError(self._describe(e)) from e
 
     def stat(self, path: str) -> Entry | None:
         pc = self._pycurl
@@ -302,7 +332,7 @@ class CurlFtpTransport(Transport):
         except CurlError as e:
             if e.code in NOT_FOUND_CODES or e.code == E_QUOTE_ERROR:
                 return None
-            raise DownloadError(describe_error(e.code, e.message, self.url)) from e
+            raise DownloadError(self._describe(e)) from e
         mtime = c.getinfo(pc.INFO_FILETIME)
         size_attr = getattr(pc, "CONTENT_LENGTH_DOWNLOAD_T", pc.CONTENT_LENGTH_DOWNLOAD)
         size = c.getinfo(size_attr)
@@ -329,32 +359,39 @@ class CurlFtpTransport(Transport):
         return buf.getvalue()
 
     def list_dir(self, path: str) -> list[Entry]:
+        """Try MLSD (exact times), then LIST, then names plus one probe per name."""
         directory = path.strip("/")
         if self._mlsd_supported:
-            try:
-                data = self._list_raw(directory, "MLSD")
-            except CurlError as e:
-                if e.code == E_REMOTE_ACCESS_DENIED:
-                    raise RemoteNotFound(path) from e
-                if e.code in (E_FTP_COULDNT_RETR_FILE, E_QUOTE_ERROR, E_REMOTE_FILE_NOT_FOUND):
-                    self._mlsd_supported = False
-                else:
-                    raise DownloadError(describe_error(e.code, e.message, self.url)) from e
-            else:
-                entries = listing.parse_mlsd(data)
-                if entries or not data.strip():
-                    return entries
-                self._mlsd_supported = False
+            entries = self._list_mlsd(path, directory)
+            if entries is not None:
+                return entries
+            self._mlsd_supported = False
         try:
             data = self._list_raw(directory, None)
         except CurlError as e:
             if e.code in (E_REMOTE_ACCESS_DENIED, E_REMOTE_FILE_NOT_FOUND):
                 raise RemoteNotFound(path) from e
-            raise DownloadError(describe_error(e.code, e.message, self.url)) from e
+            raise DownloadError(self._describe(e)) from e
         entries = listing.parse_list(data)
         if entries or not data.strip():
             return entries
-        # Unparsable LIST format: fall back to names and probe each one.
+        return self._list_by_probing(directory)
+
+    def _list_mlsd(self, path: str, directory: str) -> list[Entry] | None:
+        """None when the server does not support MLSD (or answers something else)."""
+        try:
+            data = self._list_raw(directory, "MLSD")
+        except CurlError as e:
+            if e.code == E_REMOTE_ACCESS_DENIED:
+                raise RemoteNotFound(path) from e
+            if e.code in (E_FTP_COULDNT_RETR_FILE, E_QUOTE_ERROR, E_REMOTE_FILE_NOT_FOUND):
+                return None
+            raise DownloadError(self._describe(e)) from e
+        entries = listing.parse_mlsd(data)
+        return entries if entries or not data.strip() else None
+
+    def _list_by_probing(self, directory: str) -> list[Entry]:
+        """For LIST formats we cannot parse: what can be listed itself is a directory."""
         names = listing.parse_nlst(self._list_raw(directory, None, names_only=True))
         result = []
         for name in names:
@@ -373,10 +410,3 @@ class CurlFtpTransport(Transport):
                     )
                 )
         return result
-
-
-class CurlError(Exception):
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(code, message)
-        self.code = code
-        self.message = message
