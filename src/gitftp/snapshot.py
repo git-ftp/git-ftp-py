@@ -53,7 +53,7 @@ def run_snapshot(cli: CliOptions, url_arg: str | None, directory: str | None, ou
             raise FilesystemError(
                 f"Error: The destination directory '{target}' is not empty. Aborting."
             )
-        # The session was opened without a repository; from here on it has one.
+        # Replace whatever repository the current directory is in (if any) by the new one.
         repo = GitRepo.init(dest)
         session.repo = repo
         session.git = repo

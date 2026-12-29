@@ -74,6 +74,13 @@ SKIPPED = _Skipped()
 
 
 class TransferPool:
+    """Runs tasks on up to ``jobs`` connections.
+
+    With one job (or one item) everything runs on ``primary``, the session's own
+    connection, without starting threads. Otherwise each worker thread opens its
+    own connection on first use and keeps it until the pool is closed.
+    """
+
     def __init__(
         self,
         connect: Connector,
@@ -86,7 +93,7 @@ class TransferPool:
         self.jobs = max(1, jobs)
         self.out = out
         self.primary = primary
-        self._cancel = threading.Event()
+        self._cancel = threading.Event()  # shared with every transport of this pool
         self._local = threading.local()
         self._opened: list[Transport] = []
         self._opened_lock = threading.Lock()
@@ -135,6 +142,7 @@ class TransferPool:
         t: Transport | None = getattr(self._local, "transport", None)
         if t is not None:
             return t
+        # A worker whose connection failed must not retry it for every queued item.
         failure: BaseException | None = getattr(self._local, "failure", None)
         if failure is not None:
             raise failure
@@ -159,6 +167,11 @@ class TransferPool:
         label: Callable[[T], str] = str,
         on_done: Callable[[str], None] | None = None,
     ) -> list[R | TransferError | _Skipped]:
+        """Apply ``fn`` to every item; results are in the order of ``items``.
+
+        With ``fail_fast`` the first failure is raised and the rest cancelled;
+        otherwise failures are returned in place of their results.
+        """
         if not items:
             return []
         if self.jobs == 1 or len(items) == 1:
@@ -204,7 +217,7 @@ class TransferPool:
             return SKIPPED
         except Exception:
             if self._cancel.is_set():
-                return SKIPPED
+                return SKIPPED  # a consequence of cancelling, not a failure of its own
             raise
 
     def _map_parallel(
@@ -226,6 +239,7 @@ class TransferPool:
                 futures.append(executor.submit(self._run_one, fn, item))
             pending = set(futures)
             while pending:
+                # The timeout lets the main thread notice Ctrl-C while transfers run.
                 done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                 for fut in done:
                     idx = futures.index(fut)
@@ -286,6 +300,8 @@ class TransferPool:
         on_bytes: BytesFn | None = None,
     ) -> None:
         def do(t: Transport, task: DownloadTask) -> None:
+            # Write next to the target and rename when complete, so an interrupted
+            # download never leaves a truncated file under the real name.
             part = task.local.with_name(f".{task.local.name}{PART_SUFFIX}")
             task.local.parent.mkdir(parents=True, exist_ok=True)
             try:
