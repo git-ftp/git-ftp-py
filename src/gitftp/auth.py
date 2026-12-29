@@ -86,6 +86,7 @@ def keychain_lookup(account: str, host: str, out: Output) -> str | None:
     err = proc.stderr.decode("utf-8", "replace")
     if proc.returncode != 0 or "could not be found" in err:
         return None
+    # -g prints the password to stderr, hex-encoded first when it is not plain ASCII.
     m = re.search(r'^password: (?:0x([0-9A-Fa-f]+)\s+)?"(.*)"$', err, re.MULTILINE)
     if not m:
         return None
@@ -108,7 +109,7 @@ def netrc_lookup(hostname: str, env: Mapping[str, str]) -> tuple[str, str | None
         except (netrc.NetrcParseError, OSError):
             continue
         entry = rc.authenticators(hostname)
-        if entry is None:
+        if entry is None:  # host names are case-insensitive, the netrc module is not
             for name, auth in rc.hosts.items():
                 if name.lower() == hostname.lower():
                     entry = auth
@@ -127,6 +128,59 @@ def expand_path(p: str | None) -> str | None:
     return os.path.expanduser(p)
 
 
+def _resolve_user(cfg: Config, url: RemoteURL, flags: AuthFlags, env: Mapping[str, str]) -> str:
+    if flags.user is not None:
+        return flags.user or local_user(env)
+    if url.user is not None:
+        return url.user
+    return env.get("GIT_FTP_USER") or cfg.get("user", "")
+
+
+def _resolve_password(
+    cfg: Config,
+    url: RemoteURL,
+    flags: AuthFlags,
+    out: Output,
+    env: Mapping[str, str],
+    user: str,
+) -> str | None:
+    if flags.password is not None:
+        return flags.password
+    if flags.ask_password:
+        return out.prompt_secret("Password: ")
+    if url.password is not None:
+        return url.password
+    command = flags.password_command or cfg.get("password-command")
+    if command:
+        return run_password_command(command, out)
+    keychain_spec = flags.keychain if flags.keychain is not None else cfg.lookup("keychain")
+    if keychain_spec is not None:
+        if sys.platform == "darwin":
+            return _keychain_password(keychain_spec, user, url.hostname, out)
+        out.debug("Ignoring -k on non-Darwin systems.")
+    # lookup(), not get(): a password configured as "" is a password, not "none".
+    return env.get("GIT_FTP_PASSWORD") or cfg.lookup("password")
+
+
+def _keychain_password(spec: str, user: str, hostname: str, out: Output) -> str:
+    """Look up ``spec``: ``account``, ``account@host``, ``@host`` or '' (guess both)."""
+    account, host = user, hostname
+    if "@" in spec:
+        spec_account, _, spec_host = spec.partition("@")
+        account = spec_account or account
+        host = spec_host or host
+    elif spec:
+        account = spec
+    if not account:
+        raise MissingArgumentError("Missing keychain account.")
+    password = keychain_lookup(account, host, out)
+    if password is None:
+        raise MissingArgumentError(
+            f"Password not found in keychain for account '{account} @ {host}'."
+        )
+    return password
+
+
 def resolve(
     cfg: Config,
     url: RemoteURL,
@@ -135,56 +189,11 @@ def resolve(
     *,
     env: Mapping[str, str] | None = None,
 ) -> Credentials:
+    """Apply the precedence documented at the top of this module."""
     env = os.environ if env is None else env
 
-    # -- user ----------------------------------------------------------------
-    if flags.user is not None:
-        user = flags.user or local_user(env)
-    elif url.user is not None:
-        user = url.user
-    elif env.get("GIT_FTP_USER"):
-        user = env["GIT_FTP_USER"]
-    else:
-        user = cfg.get("user", "")
-
-    # -- password ------------------------------------------------------------
-    password: str | None
-    if flags.password is not None:
-        password = flags.password
-    elif flags.ask_password:
-        password = out.prompt_secret("Password: ")
-    elif url.password is not None:
-        password = url.password
-    else:
-        password = None
-        command = flags.password_command or cfg.get("password-command")
-        keychain_spec = flags.keychain if flags.keychain is not None else cfg.lookup("keychain")
-        if command:
-            password = run_password_command(command, out)
-        elif keychain_spec is not None:
-            if sys.platform != "darwin":
-                out.debug("Ignoring -k on non-Darwin systems.")
-            else:
-                account, host = user, url.hostname
-                if "@" in keychain_spec:
-                    a, _, h = keychain_spec.partition("@")
-                    account = a or account
-                    host = h or host
-                elif keychain_spec:
-                    account = keychain_spec
-                if not account:
-                    raise MissingArgumentError("Missing keychain account.")
-                found = keychain_lookup(account, host, out)
-                if found is None:
-                    raise MissingArgumentError(
-                        f"Password not found in keychain for account '{account} @ {host}'."
-                    )
-                password = found
-        if password is None:
-            if env.get("GIT_FTP_PASSWORD"):
-                password = env["GIT_FTP_PASSWORD"]
-            else:
-                password = cfg.lookup("password")
+    user = _resolve_user(cfg, url, flags, env)
+    password = _resolve_password(cfg, url, flags, out, env, user)
 
     # -- netrc ---------------------------------------------------------------
     if user == "" and password is None:
