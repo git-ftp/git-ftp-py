@@ -22,6 +22,9 @@ from gitftp.transport.base import Connector, ProgressFn, TransferCancelled, Tran
 T = TypeVar("T")
 R = TypeVar("R")
 
+PART_SUFFIX = ".git-ftp-part"
+"""Suffix of the temporary file a download is written to until it is complete."""
+
 BytesFn = Callable[[str, int], None]
 """Called as ``(label, bytes_done)`` while a file transfers, from the worker thread."""
 
@@ -283,7 +286,7 @@ class TransferPool:
         on_bytes: BytesFn | None = None,
     ) -> None:
         def do(t: Transport, task: DownloadTask) -> None:
-            part = task.local.with_name(f".{task.local.name}.git-ftp-part")
+            part = task.local.with_name(f".{task.local.name}{PART_SUFFIX}")
             task.local.parent.mkdir(parents=True, exist_ok=True)
             try:
                 t.get_file(task.remote, part, progress=_bytes_fn(on_bytes, task.label))

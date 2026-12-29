@@ -8,9 +8,12 @@ from typing import Any, TypeVar
 
 import click
 
+from gitftp.errors import DownloadError
 from gitftp.options import CliOptions
 from gitftp.output import Output
 from gitftp.session import Session, open_session
+from gitftp.transport import registry
+from gitftp.transport.base import RemoteNotFound
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -197,6 +200,24 @@ def prepare(ctx: click.Context, kw: dict[str, Any]) -> tuple[CliOptions, Output]
     out.level = opts.level
     ctx.obj = out
     return opts, out
+
+
+def fetch_deployed_sha(session: Session) -> str:
+    """The deployed commit for ``show`` and ``log``; closes the connection afterwards.
+
+    Both hand the terminal over to git (and its pager), possibly for a long time,
+    so the server connection is not kept open meanwhile.
+    """
+    registry.check_available(session.url.scheme)
+    try:
+        data = session.primary.get(session.deployed_sha1_file)
+    except (RemoteNotFound, DownloadError) as e:
+        raise DownloadError(f"Could not get uploaded log file. {e}") from e
+    sha = data.decode("utf-8", "replace").strip()
+    if not sha:
+        raise DownloadError("Could not get uploaded log file. It is empty.")
+    session.close()
+    return sha
 
 
 def session_for(

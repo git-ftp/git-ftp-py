@@ -7,12 +7,11 @@ import traceback
 
 import click
 
-from gitftp.cli.group import ACTIONS, build_group
+from gitftp.cli.group import ACTIONS, USAGE, build_group
 from gitftp.cli.options import OPTIONAL_VALUE_OPTIONS, VALUE_OPTIONS, long_name
 from gitftp.errors import Aborted, ExitCode, GitFtpError, MissingArgumentError
 from gitftp.output import Level, Output
 
-USAGE = "git-ftp <action> [<options>] [<url>]"
 _PASSTHROUGH = {"-h", "--help", "--version"}
 
 

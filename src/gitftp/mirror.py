@@ -17,12 +17,11 @@ from gitftp.options import CliOptions
 from gitftp.output import Output
 from gitftp.progress import Progress
 from gitftp.session import Session, open_session
-from gitftp.transfer import DownloadTask, TransferError, TransferPool
+from gitftp.transfer import PART_SUFFIX, DownloadTask, TransferError, TransferPool
 from gitftp.transport import registry
 from gitftp.transport.base import Entry, RemoteNotFound, Transport
 
 PROTECTED = frozenset({".git", ".git-ftp-ignore", ".git-ftp-include", ".git-ftp-config", LOCK_FILE})
-PART_SUFFIX = ".git-ftp-part"
 
 
 @dataclass

@@ -7,7 +7,10 @@ from typing import Any
 
 import click
 
+from gitftp.errors import ExitCode
 from gitftp.version import version_line
+
+USAGE = "git-ftp <action> [<options>] [<url>]"
 
 ACTIONS: tuple[str, ...] = (
     "init",
@@ -59,8 +62,8 @@ def build_group() -> click.Group:
     @click.pass_context
     def group(ctx: click.Context, /, **_kw: Any) -> None:
         if ctx.invoked_subcommand is None:
-            click.echo("git-ftp <action> [<options>] [<url>]")
-            ctx.exit(2)
+            click.echo(USAGE)
+            ctx.exit(int(ExitCode.USAGE))
 
     for name, module_name in _MODULES.items():
         module = importlib.import_module(module_name)
