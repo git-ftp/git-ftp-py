@@ -92,8 +92,7 @@ class _Run:
     # -- entry -------------------------------------------------------------
     def run(self) -> DeployResult:
         self.session.git.check_version()
-        if self.repo.is_dirty():
-            raise GitError("Dirty repository: Having uncommitted changes. Exiting...")
+        self.repo.require_no_uncommitted_changes()
         original_branch: str | None = None
         branch = self.opts.branch or self.session.cfg.get("branch")
         if branch:
@@ -145,20 +144,16 @@ class _Run:
             if rc:
                 raise HookError(f"{PRE_PUSH} hook failed with exit code {rc}.")
 
-        lock = RemoteLock(
+        with RemoteLock(
             self.session.primary,
             local,
             enabled=self.opts.lock,
             force=self.opts.force,
             dry_run=self.opts.dry_run,
             out=self.out,
-        )
-        lock.acquire()
-        try:
+        ):
             self._run_sync(cs, local)
             self._upload_log(local, deployed)
-        finally:
-            lock.release()
 
         if not self.opts.no_post_hooks:
             rc = run_hook(

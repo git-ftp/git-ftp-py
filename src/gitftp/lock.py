@@ -10,6 +10,7 @@ import getpass
 import socket
 from datetime import datetime, timezone
 from email.utils import format_datetime
+from types import TracebackType
 
 from gitftp.errors import RemoteLockedError, UploadError
 from gitftp.output import Output
@@ -39,6 +40,12 @@ def holder_message(now: datetime | None = None) -> str:
 
 
 class RemoteLock:
+    """Holds the remote lock for the duration of a ``with`` block.
+
+    Entering does nothing unless ``enabled`` and leaving only removes a lock this
+    instance wrote, so callers can use it unconditionally.
+    """
+
     def __init__(
         self,
         transport: Transport,
@@ -57,7 +64,20 @@ class RemoteLock:
         self.out = out
         self.held = False
 
+    def __enter__(self) -> RemoteLock:
+        self.acquire()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.release()
+
     def check(self) -> None:
+        """Raise when someone deploying another commit holds the lock."""
         self.out.debug("Checking remote lock.")
         try:
             data = self.transport.get(LOCK_FILE)
@@ -89,6 +109,6 @@ class RemoteLock:
         self.out.debug("Releasing remote lock.")
         try:
             self.transport.delete(LOCK_FILE)
-        except Exception as e:
+        except Exception as e:  # must not mask the outcome of the deploy itself
             self.out.warn(f"Could not remove remote lock: {e}")
         self.held = False

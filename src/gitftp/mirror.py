@@ -288,35 +288,29 @@ def _changed_only(repo: GitRepo, session: Session, a: str, b: str | None) -> set
 def run_download(session: Session, opts: MirrorOptions) -> None:
     repo = session.require_repo()
     registry.check_available(session.url.scheme)
-    if repo.is_dirty():
-        raise GitError("Dirty repository: Having uncommitted changes. Exiting...")
+    repo.require_no_uncommitted_changes()
     if repo.has_any_changes():
         raise GitError("Dirty repository: Having untracked files. Exiting...")
     local = repo.head_sha()
     only = None
     if opts.changed_only:
         only = _changed_only(repo, session, _deployed_sha(session), None)
-    lock = RemoteLock(
+    with RemoteLock(
         session.primary,
         local,
         enabled=opts.lock,
         force=opts.force,
         dry_run=opts.dry_run,
         out=session.out,
-    )
-    lock.acquire()
-    try:
+    ):
         download_remote_updates(session, opts, only)
-    finally:
-        lock.release()
 
 
 def run_pull(session: Session, opts: MirrorOptions) -> None:
     repo = session.require_repo()
     out = session.out
     registry.check_available(session.url.scheme)
-    if repo.is_dirty():
-        raise GitError("Dirty repository: Having uncommitted changes. Exiting...")
+    repo.require_no_uncommitted_changes()
     current = repo.current_branch()
     deployed = _deployed_sha(session)
     out.debug(f"Last deployed SHA1 for {session.url.name()} is {deployed}.")
@@ -327,19 +321,15 @@ def run_pull(session: Session, opts: MirrorOptions) -> None:
     new = deployed
     try:
         stashed = repo.stash_push_untracked()
-        lock = RemoteLock(
+        with RemoteLock(
             session.primary,
             deployed,
             enabled=opts.lock,
             force=opts.force,
             dry_run=opts.dry_run,
             out=out,
-        )
-        lock.acquire()
-        try:
+        ):
             download_remote_updates(session, opts, only)
-        finally:
-            lock.release()
         if not opts.dry_run:
             repo.add_all()
             if repo.has_any_changes():

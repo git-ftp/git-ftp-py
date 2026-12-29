@@ -154,7 +154,12 @@ class GitRepo(GitRunner):
         return proc.returncode == 0
 
     def is_dirty(self) -> bool:
+        """Whether tracked files have changes (untracked files do not count)."""
         return bool(self.out("status", "-uno", "--porcelain").strip())
+
+    def require_no_uncommitted_changes(self) -> None:
+        if self.is_dirty():
+            raise GitError("Dirty repository: Having uncommitted changes. Exiting...")
 
     def has_any_changes(self) -> bool:
         return bool(self.out("status", "--porcelain").strip())
