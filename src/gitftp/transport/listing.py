@@ -40,6 +40,7 @@ def _parse_mlsd_time(value: str) -> int | None:
 
 
 def parse_mlsd(data: bytes) -> list[Entry]:
+    """Parse ``type=file;size=12;modify=20260101120000; name`` lines (RFC 3659)."""
     entries: list[Entry] = []
     for line in _decode(data):
         facts_part, sep, name = line.partition(" ")
@@ -66,6 +67,10 @@ def parse_mlsd(data: bytes) -> list[Entry]:
 
 
 def _guess_year_ts(month: int, day: int, hour: int, minute: int, now: datetime) -> int:
+    """``ls`` omits the year for recent files: assume the latest one not in the future.
+
+    One day of slack covers servers that list in a time zone ahead of UTC.
+    """
     year = now.year
     try:
         dt = datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
@@ -77,79 +82,81 @@ def _guess_year_ts(month: int, day: int, hour: int, minute: int, now: datetime) 
 
 
 def parse_list(data: bytes, now: datetime | None = None) -> list[Entry]:
-    """Parse a ``LIST`` reply in Unix ``ls -l`` or DOS/IIS format."""
+    """Parse a ``LIST`` reply in Unix ``ls -l`` or DOS/IIS format; skip other lines."""
     now = now or datetime.now(timezone.utc)
     entries: list[Entry] = []
     for line in _decode(data):
         if line.lower().startswith("total "):
             continue
-        m = _UNIX_RE.match(line)
-        if m:
-            name = m.group("name")
-            is_link = m.group("type") == "l"
-            if is_link and " -> " in name:
-                name = name.split(" -> ", 1)[0]
-            if name in (".", ".."):
-                continue
-            month = _MONTHS.get(m.group("month").lower())
-            if month is None:
-                continue
-            day = int(m.group("day"))
-            if m.group("year"):
-                dt = datetime(int(m.group("year")), month, day, tzinfo=timezone.utc)
-                mtime = int(dt.timestamp())
-            else:
-                mtime = _guess_year_ts(
-                    month, day, int(m.group("hour")), int(m.group("minute")), now
-                )
-            entries.append(
-                Entry(
-                    name=name,
-                    is_dir=m.group("type") == "d",
-                    size=int(m.group("size")),
-                    mtime=mtime,
-                    mtime_exact=False,
-                    is_link=is_link,
-                )
-            )
-            continue
-        m = _DOS_RE.match(line)
-        if m:
-            name = m.group("name")
-            if name in (".", ".."):
-                continue
-            year = int(m.group("year"))
-            if year < 100:
-                year += 2000 if year < 70 else 1900
-            hour = int(m.group("hour")) % 12
-            if m.group("ampm") == "PM":
-                hour += 12
-            dt = datetime(
-                year,
-                int(m.group("month")),
-                int(m.group("day")),
-                hour,
-                int(m.group("minute")),
-                tzinfo=timezone.utc,
-            )
-            is_dir = m.group("size") == "<DIR>"
-            entries.append(
-                Entry(
-                    name=name,
-                    is_dir=is_dir,
-                    size=None if is_dir else int(m.group("size")),
-                    mtime=int(dt.timestamp()),
-                    mtime_exact=False,
-                )
-            )
+        entry: Entry | None = None
+        if m := _UNIX_RE.match(line):
+            entry = _unix_entry(m, now)
+        elif m := _DOS_RE.match(line):
+            entry = _dos_entry(m)
+        if entry is not None:
+            entries.append(entry)
     return entries
 
 
+def _unix_entry(m: re.Match[str], now: datetime) -> Entry | None:
+    name = m.group("name")
+    is_link = m.group("type") == "l"
+    if is_link:
+        name = name.split(" -> ", 1)[0]  # "name -> target"
+    if name in (".", ".."):
+        return None
+    month = _MONTHS.get(m.group("month").lower())
+    if month is None:
+        return None
+    day = int(m.group("day"))
+    if m.group("year"):
+        dt = datetime(int(m.group("year")), month, day, tzinfo=timezone.utc)
+        mtime = int(dt.timestamp())
+    else:
+        mtime = _guess_year_ts(month, day, int(m.group("hour")), int(m.group("minute")), now)
+    return Entry(
+        name=name,
+        is_dir=m.group("type") == "d",
+        size=int(m.group("size")),
+        mtime=mtime,
+        mtime_exact=False,
+        is_link=is_link,
+    )
+
+
+def _dos_entry(m: re.Match[str]) -> Entry | None:
+    name = m.group("name")
+    if name in (".", ".."):
+        return None
+    year = int(m.group("year"))
+    if year < 100:  # two digits: 70-99 are the 1900s, 00-69 the 2000s
+        year += 2000 if year < 70 else 1900
+    hour = int(m.group("hour")) % 12  # 12 AM is hour 0, 12 PM is hour 12
+    if m.group("ampm") == "PM":
+        hour += 12
+    dt = datetime(
+        year,
+        int(m.group("month")),
+        int(m.group("day")),
+        hour,
+        int(m.group("minute")),
+        tzinfo=timezone.utc,
+    )
+    is_dir = m.group("size") == "<DIR>"
+    return Entry(
+        name=name,
+        is_dir=is_dir,
+        size=None if is_dir else int(m.group("size")),
+        mtime=int(dt.timestamp()),
+        mtime_exact=False,
+    )
+
+
 def parse_nlst(data: bytes) -> list[str]:
+    """Bare names; some servers answer with full paths, so keep the last component."""
     names = []
     for line in _decode(data):
-        name = line.rsplit("/", 1)[-1] if line.endswith("/") is False else line.rstrip("/")
-        name = name.rsplit("/", 1)[-1]
+        name = line.rstrip("/").rsplit("/", 1)[-1]
         if name and name not in (".", ".."):
             names.append(name)
     return names

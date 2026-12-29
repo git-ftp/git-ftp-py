@@ -108,8 +108,8 @@ class Config:
 
     def git_option(self, dotted: str) -> str | None:
         """An ordinary (never scoped) git option such as ``http.proxy``."""
-        value = self._sources[1].get(dotted.lower())
-        return value
+        _file_cfg, git_cfg = self._sources
+        return git_cfg.get(dotted.lower())
 
 
 # -- scopes -----------------------------------------------------------------
@@ -129,12 +129,8 @@ def add_scope(git: GitRunner, scope: str, raw_url: str) -> None:
     if not raw_url:
         raise MissingArgumentError("Missing URL argument.")
     u = urlmod.parse(raw_url)
-    lead = "/" if u.absolute else ""
-    bare = (
-        f"{u.scheme.value}://{u.host}/{lead}{u.path}".rstrip("/")
-        if u.path
-        else (f"{u.scheme.value}://{u.host}/{lead}".rstrip("/"))
-    )
+    # The credentials go into their own keys, so the stored URL has none.
+    bare = f"{u.scheme.value}://{u.name()}".rstrip("/")
     git.config_set(f"{SECTION}.{scope}.url", bare)
     if u.user is not None:
         git.config_set(f"{SECTION}.{scope}.user", u.user)
