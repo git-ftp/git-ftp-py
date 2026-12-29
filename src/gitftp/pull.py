@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from gitftp.changeset import remote_path
 from gitftp.errors import DownloadError, GitError
-from gitftp.gitrepo import GitRepo
+from gitftp.gitrepo import GitRepo, is_commit_id
 from gitftp.lock import RemoteLock
 from gitftp.mirror import MirrorOptions, download_remote_updates
 from gitftp.session import Session
@@ -22,6 +22,10 @@ def _deployed_sha(session: Session) -> str:
     sha = data.decode("utf-8", "replace").strip()
     if not sha:
         raise DownloadError("Could not get last commit. Use 'git ftp init' for the initial push.")
+    if not is_commit_id(sha):
+        raise DownloadError(
+            f"'{session.deployed_sha1_file}' on the server does not contain a commit id."
+        )
     return sha
 
 

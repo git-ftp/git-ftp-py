@@ -16,7 +16,7 @@ from gitftp.errors import (
     UploadError,
     UsageError,
 )
-from gitftp.gitrepo import UnknownCommit
+from gitftp.gitrepo import UnknownCommit, is_commit_id
 from gitftp.hooks import POST_PUSH, PRE_PUSH, run_hook
 from gitftp.lock import RemoteLock
 from gitftp.options import CliOptions
@@ -130,6 +130,8 @@ class _Run:
         deployed, take_all = self._deployed_sha()
         local = self.repo.head_sha()
         cs = self._changeset(deployed, take_all, local)
+        if deployed and not self._usable(deployed):
+            deployed = None  # hooks must not receive arbitrary text from the server
         if cs is None:
             self.out.info(f"No changed files for {self.url.name()}. Everything up-to-date.")
             return DeployResult(local_sha=local, deployed_sha=deployed, up_to_date=True)
@@ -211,6 +213,10 @@ class _Run:
         self.out.debug(f"Last deployed SHA1 for {self.url.name()} is {deployed}.")
         return deployed, self.opts.all
 
+    def _usable(self, deployed: str) -> bool:
+        """``--commit`` is the user's own and may be any revision; the server's may not."""
+        return bool(self.opts.commit) or is_commit_id(deployed)
+
     def _changeset(
         self, deployed: str | None, take_all: bool, local: str
     ) -> csmod.ChangeSet | None:
@@ -224,6 +230,8 @@ class _Run:
         if not take_all and deployed == local:
             return None
         try:
+            if deployed and not take_all and not self._usable(deployed):
+                raise UnknownCommit(deployed)
             return csmod.build(repo, syncroot, deployed, take_all, out)
         except UnknownCommit:
             pass

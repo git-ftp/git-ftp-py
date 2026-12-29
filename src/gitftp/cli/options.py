@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 import click
 
 from gitftp.errors import DownloadError
+from gitftp.gitrepo import is_commit_id
 from gitftp.options import CliOptions
 from gitftp.output import Output
 from gitftp.session import Session, open_session
@@ -216,6 +217,8 @@ def fetch_deployed_sha(session: Session) -> str:
     sha = data.decode("utf-8", "replace").strip()
     if not sha:
         raise DownloadError("Could not get uploaded log file. It is empty.")
+    if not is_commit_id(sha):
+        raise DownloadError("The uploaded log file does not contain a commit id.")
     session.close()
     return sha
 

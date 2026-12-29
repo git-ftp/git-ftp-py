@@ -32,6 +32,18 @@ def _split_z(data: bytes) -> list[str]:
     return [_decode(item) for item in data.split(b"\0") if item]
 
 
+_COMMIT_ID_RE = re.compile(r"[0-9a-fA-F]{4,64}")
+
+
+def is_commit_id(text: str) -> bool:
+    """Whether ``text`` is a (possibly abbreviated) hex commit id.
+
+    The commit log comes from the server. Anything else must not reach git, which
+    would read ``--output=<file>`` as an option and overwrite that file.
+    """
+    return _COMMIT_ID_RE.fullmatch(text) is not None
+
+
 class UnknownCommit(Exception):
     """A diff against a commit git does not know."""
 

@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+- The commit id read from the server is validated before it is passed to git. A malicious server could inject git options and overwrite local files. `push` treats an invalid id like an unknown commit; `show`, `log`, `pull` and `download --changed-only` stop with an error.
+
 ## [2.1.0] 2026-10-26
 
 ### Changed
