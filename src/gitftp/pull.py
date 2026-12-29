@@ -26,6 +26,7 @@ def _deployed_sha(session: Session) -> str:
 
 
 def _changed_only(repo: GitRepo, session: Session, a: str, b: str | None) -> set[str]:
+    """Remote paths that differ between two commits (``b=None``: the working tree)."""
     names = repo.diff_names_between(a, b)
     only = {remote_path(n, session.syncroot) for n in names}
     session.out.debug("Only pulling diff files:\n" + "\n".join(sorted(only)))
@@ -53,7 +54,24 @@ def run_download(session: Session, opts: MirrorOptions) -> None:
         download_remote_updates(session, opts, only)
 
 
+def _commit_download(repo: GitRepo) -> str | None:
+    """Commit what the mirror changed; None when there was nothing to commit."""
+    repo.add_all()
+    if not repo.has_any_changes():
+        return None
+    body = repo.diff_head_name_status()
+    if not repo.commit("[git-ftp] remotely untracked modifications", body):
+        return None
+    return repo.head_sha()
+
+
 def run_pull(session: Session, opts: MirrorOptions) -> None:
+    """Commit the remote changes on top of the deployed commit, then merge that.
+
+    The mirror runs on a detached checkout of the deployed commit: against that
+    tree the only differences are changes made on the server, so git can merge
+    them with local work done since.
+    """
     repo = session.require_repo()
     out = session.out
     registry.check_available(session.url.scheme)
@@ -67,6 +85,7 @@ def run_pull(session: Session, opts: MirrorOptions) -> None:
     stashed = False
     new = deployed
     try:
+        # Untracked files would otherwise be deleted by the mirror or committed.
         stashed = repo.stash_push_untracked()
         with RemoteLock(
             session.primary,
@@ -78,11 +97,7 @@ def run_pull(session: Session, opts: MirrorOptions) -> None:
         ):
             download_remote_updates(session, opts, only)
         if not opts.dry_run:
-            repo.add_all()
-            if repo.has_any_changes():
-                body = repo.diff_head_name_status()
-                if repo.commit("[git-ftp] remotely untracked modifications", body):
-                    new = repo.head_sha()
+            new = _commit_download(repo) or deployed
             out.debug(
                 f"Uploading commit log to {session.url.display()}{session.deployed_sha1_file}."
             )

@@ -16,13 +16,20 @@ from gitftp.transport import registry
 from gitftp.transport.base import RemoteNotFound
 
 
+def _default_directory(raw_url: str) -> str:
+    """The last path component of the URL, as ``git clone`` does; '' without one."""
+    _, slash, last = raw_url.rstrip("/").rpartition("/")
+    return last if slash else ""
+
+
 def run_snapshot(cli: CliOptions, url_arg: str | None, directory: str | None, out: Output) -> None:
+    """Download the remote into a new directory, commit it and mark it as deployed."""
     session = open_session(cli, url_arg, out, need_repo=False, need_url=False)
-    if not (url_arg or os.environ.get("GIT_FTP_URL") or session.cfg.get("url")):
+    raw = url_arg or os.environ.get("GIT_FTP_URL") or session.cfg.get("url")
+    if not raw:
         raise UsageError("Error: give a URL to snapshot.")
     registry.check_available(session.url.scheme)
-    raw = url_arg or os.environ.get("GIT_FTP_URL") or session.cfg.get("url")
-    target = directory or (raw.rstrip("/").rsplit("/", 1)[-1] if "/" in raw.rstrip("/") else "")
+    target = directory or _default_directory(raw)
     if not target or "://" in target:
         target = session.url.hostname
     try:
@@ -46,6 +53,7 @@ def run_snapshot(cli: CliOptions, url_arg: str | None, directory: str | None, ou
             raise FilesystemError(
                 f"Error: The destination directory '{target}' is not empty. Aborting."
             )
+        # The session was opened without a repository; from here on it has one.
         repo = GitRepo.init(dest)
         session.repo = repo
         session.git = repo
